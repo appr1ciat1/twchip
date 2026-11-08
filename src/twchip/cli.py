@@ -87,16 +87,39 @@ def _pipeline(cfg: Config):
     return Pipeline(cfg)
 
 
+def report_run(p) -> None:
+    """印出本次新發布的單位數與對各主機的請求數。在 GitHub Actions 上另外寫入
+    步驟輸出（published、requests，供 daily 決定要不要重建網站）與執行摘要。"""
+    import os
+    counts = p.request_counts()
+    total = sum(counts.values())
+    line = "、".join(f"{h} {n} 次" for h, n in sorted(counts.items())) or "無"
+    print(f"本次新發布 {p.n_published} 個單位；對資料來源的請求共 {total} 次（{line}）")
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as f:
+            f.write(f"published={p.n_published}\nrequests={total}\n")
+    summ = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summ:
+        with open(summ, "a", encoding="utf-8") as f:
+            f.write("### 本次執行\n\n| 項目 | 數量 |\n|---|---|\n"
+                    f"| 新發布的單位 | {p.n_published} |\n"
+                    + "".join(f"| 請求 {h} | {n} |\n" for h, n in sorted(counts.items()))
+                    + f"| 請求合計 | {total} |\n")
+
+
 def cmd_run(cfg: Config, args) -> int:
     end = datetime.now(TPE).date()
     p = _pipeline(cfg)
     p.run(end - timedelta(days=args.lookback), end, args.datasets, args.force)
+    report_run(p)
     return 0
 
 
 def cmd_backfill(cfg: Config, args) -> int:
     p = _pipeline(cfg)
     p.run(_d(args.start), _d(args.end), args.datasets, args.force)
+    report_run(p)
     return 0
 
 

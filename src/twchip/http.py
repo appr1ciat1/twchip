@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date
 from typing import Optional
@@ -36,6 +37,8 @@ class Fetcher:
         self.session = session or requests.Session()
         self.session.headers.update({"User-Agent": UA, "Accept-Language": "zh-TW,zh;q=0.9"})
         self._last: dict[str, float] = {}
+        # 每個主機實際送出的請求數（含重試）。每次執行結束時印出，用來監控對資料來源的負擔。
+        self.counts: Counter = Counter()
 
     def _throttle(self, host: str) -> None:
         gap = self.min_interval.get(host, 1.0)
@@ -49,6 +52,7 @@ class Fetcher:
         last_err: Optional[Exception] = None
         for attempt in range(self.retries):
             self._throttle(host)
+            self.counts[host] += 1
             try:
                 r = self.session.get(url, params=params, timeout=self.timeout)
             except requests.RequestException as e:

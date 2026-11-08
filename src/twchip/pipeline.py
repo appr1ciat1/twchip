@@ -71,6 +71,12 @@ class Pipeline:
         self.log = log
         self.cal = Calendar(cfg.meta_dir / "calendar.parquet")
         self.cal.add_seed()
+        # 本次執行新發布的單位數（券商分點以「股票」計）。daily 用它決定要不要重建網站。
+        self.n_published = 0
+
+    def request_counts(self) -> dict[str, int]:
+        """本次執行對各主機實際送出的請求數（含重試）。測試注入的假來源不經過 Fetcher，計數為 0。"""
+        return dict(self.fx.counts)
 
     # ------------------------------------------------------------ 公開介面
 
@@ -177,6 +183,8 @@ class Pipeline:
         if o.status == "cached" and old.get("status") == "published":
             old["last_seen_cached"] = self.now().isoformat()
             return
+        if o.status == "published":
+            self.n_published += 1
         units[key] = o.__dict__
 
     def _waivers(self) -> list[dict]:
@@ -264,19 +272,14 @@ class Pipeline:
         # 沒有設定鉅額交易來源時（例如測試），沿用未扣除的比較
         use_ref = blk is not None or ("block_trades", "TWSE") not in self.units
         rows, sums, per, quarantine = [], [], {}, []
-        for code in self.cfg.broker_codes:
-            if code in have or code in exempt:
-                continue
-            quote = qidx.loc[code] if code in qidx.index else None
-            if quote is None or (pd.notna(quote.get("volume_shares")) and quote["volume_shares"] == 0):
-                exempt.add(code)
-                per[code] = {"status": "exempt", "detail": "當日無成交"}
-                continue
-            try:
-                p = self.broker_fn(code, d)
-            except FetchError as e:
-                per[code] = {"status": "error", "detail": str(e)}
-                continue
+        fetched, halt = self._broker_fetch(d, have, exempt, qidx, per)
+        if halt is not None and halt[0] == "not_published":
+            # 富邦還沒更新這一天：不是資料錯誤，不隔離；下一次執行再試。
+            self.log(f"[{d}] broker {halt[1]}")
+            return {"status": "not_published", "detail": halt[1],
+                    "stocks": {**prev_rep.get("stocks", {}), **per},
+                    "exempt": {c: "當日無成交" for c in exempt}}
+        for code, quote, p in fetched:
             summ = p.extras.get("summary", {})
             if not p.df.empty:
                 summ["implied_vol_lots"] = rules.implied_volume_lots(p.df)
@@ -304,6 +307,7 @@ class Pipeline:
                 rows.append(p.df)
                 sums.append(summ)
         if rows:
+            self.n_published += len(rows)
             new = pd.concat(([cur] if cur is not None else []) + rows, ignore_index=True)
             self.store.write_curated("broker_top", "ALL", d, new)
             ns = pd.DataFrame(sums)
@@ -314,9 +318,56 @@ class Pipeline:
         have |= {c for c, v in per.items() if v["status"] == "published"}
         todo = [c for c in self.cfg.broker_codes if c not in have and c not in exempt]
         merged_per = {**prev_rep.get("stocks", {}), **per}
+        if halt is not None and todo and not quarantine:
+            return {"status": "error", "detail": f"{halt[1]}；完成 {len(have)}，待處理 {todo}",
+                    "stocks": merged_per, "exempt": {c: "當日無成交" for c in exempt}}
         return {"status": "published" if not todo else ("quarantined" if quarantine else "pending"),
                 "detail": f"完成 {len(have)}，豁免 {len(exempt)}，待處理 {todo}",
                 "stocks": merged_per, "exempt": {c: "當日無成交" for c in exempt}}
+
+    def _broker_fetch(self, d: date, have: set, exempt: set, qidx: pd.DataFrame, per: dict):
+        """抓取待處理股票的富邦頁面，盡量少打請求。回傳 (抓到的 [(代號, 行情, 解析結果)], 中止原因或 None)。
+
+        三種情況提早停止，不再抓其餘股票：
+        - 富邦還沒更新這一天：這一天還沒有任何股票完成，而且最先抓的兩檔（只剩一檔時就是那一檔）
+          頁面日期都早於請求日期。回傳 ("not_published", 說明)。
+          只看一檔不夠：單一股票拿到舊頁面是資料錯誤（應隔離），全部都舊才是還沒更新。
+        - 本次第一個請求就連線失敗：主機可能有問題，不連續重打。回傳 ("error", 說明)。
+        - 最先抓的那一頁讀不到「最後更新日」：頁面可能改版，其餘 19 檔也會一樣。回傳 ("error", 說明)。
+          這一頁照常檢查（T1 會失敗而隔離），留下原始頁面供診斷。
+        """
+        fetched: list = []
+        probing = not have      # 這一天還沒有任何股票完成，才需要判斷富邦是否已更新
+        stale: list = []        # 探測期間頁面日期早於 d 的日期
+        for code in self.cfg.broker_codes:
+            if code in have or code in exempt:
+                continue
+            quote = qidx.loc[code] if code in qidx.index else None
+            if quote is None or (pd.notna(quote.get("volume_shares")) and quote["volume_shares"] == 0):
+                exempt.add(code)
+                per[code] = {"status": "exempt", "detail": "當日無成交"}
+                continue
+            try:
+                p = self.broker_fn(code, d)
+            except FetchError as e:
+                per[code] = {"status": "error", "detail": str(e)}
+                if not fetched:
+                    return fetched, ("error", f"第一檔 {code} 抓取失敗，本次不再請求富邦：{e}")
+                continue
+            fetched.append((code, quote, p))
+            if not probing:
+                continue
+            if p.served_date is None:
+                return fetched, ("error", f"{code} 頁面讀不到最後更新日，可能改版；本次不再請求富邦")
+            if p.served_date < d:
+                stale.append(p.served_date)
+                if len(stale) == 2:
+                    return fetched, ("not_published", f"富邦尚未更新：最先兩檔頁面日期 {stale[0]}、{stale[1]}")
+            else:
+                probing = False   # 有一檔已是當天：富邦已更新，照常抓完；先前那檔舊頁面會被 T1 隔離
+        if probing and len(fetched) == 1 and len(stale) == 1:
+            return fetched, ("not_published", f"富邦尚未更新：唯一待處理的 {fetched[0][0]} 頁面日期 {stale[0]}")
+        return fetched, None
 
     def _block_shares(self, d: date) -> Optional[dict[str, int]]:
         """當日各股鉅額交易股數合計；鉅額交易尚未發布時回傳 None。"""

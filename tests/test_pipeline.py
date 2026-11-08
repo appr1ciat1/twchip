@@ -344,3 +344,90 @@ def test_tpex_holdings_wait_until_settled(tmp_path):
     p2 = make(tmp_path, mk)                                                  # 隔天 01:00
     p2.run(last, last, fetch_holidays=False)
     assert status(p2, last)["foreign_holdings/TPEX"] == "published"
+
+
+# ---------------------------------------------------------------- 富邦：盡量少打請求
+def _fubon(mk, served_for, calls, raise_for=()):
+    """假的富邦來源：served_for(code, d) 決定頁面自稱的日期；記錄每一次請求。"""
+    from twchip.http import FetchError
+
+    def bfn(code, d):
+        calls.append((code, d))
+        if code in raise_for:
+            raise FetchError("HTTP 503")
+        p = mk.broker(code, d)
+        return Parsed(p.dataset, p.market, p.df, served_for(code, d), extras=p.extras, raw=p.raw)
+    return bfn
+
+
+def test_fubon_not_updated_stops_after_two_pages(tmp_path):
+    """富邦還沒更新當天：最先兩檔都是前一天的頁面 → 判定「尚未更新」，不再抓其餘股票，也不隔離。"""
+    mk, last = Market(DAYS), DAYS[-1]
+    p = make(tmp_path, mk)
+    p.run(DAYS[0], DAYS[-2], fetch_holidays=False)         # 前面的日子先完成
+    calls = []
+    p2 = make(tmp_path, mk)
+    p2.broker_fn = _fubon(mk, lambda c, d: DAYS[-2], calls)
+    p2.run(last, last, fetch_holidays=False)
+    u = p2.store.read_quality(last)["units"]["broker_top/ALL"]
+    assert u["status"] == "not_published" and "富邦尚未更新" in u["detail"], u
+    assert len(calls) == 2, calls                          # 3 檔只抓了 2 檔
+    assert not list((tmp_path / "quarantine" / "broker_top").rglob(f"{last}.parquet"))
+    assert not p2.store.has_curated("broker_top", "ALL", last)
+    # 富邦更新後再跑：全部發布，計數正確
+    calls2 = []
+    p3 = make(tmp_path, mk)
+    p3.broker_fn = _fubon(mk, lambda c, d: d, calls2)
+    p3.run(last, last, fetch_holidays=False)
+    assert status(p3, last)["broker_top/ALL"] == "published"
+    assert len(calls2) == len(CODES) and p3.n_published == len(CODES)
+
+
+def test_one_stale_page_is_still_quarantined(tmp_path):
+    """只有一檔拿到舊頁面、下一檔是當天：那是資料錯誤（隔離），其他照常抓完。"""
+    mk, last = Market(DAYS), DAYS[-1]
+    calls = []
+    p = make(tmp_path, mk)
+    p.broker_fn = _fubon(mk, lambda c, d: DAYS[-2] if (c == CODES[0] and d == last) else d, calls)
+    p.run(DAYS[0], last, fetch_holidays=False)
+    st = p.store.read_quality(last)["units"]["broker_top/ALL"]["stocks"]
+    assert st[CODES[0]]["status"] == "quarantined" and st[CODES[1]]["status"] == "published"
+    assert sum(1 for c, d in calls if d == last) == len(CODES)
+
+
+def test_first_fubon_error_stops_this_run(tmp_path):
+    """本次第一個請求就失敗（主機異常）：不再連續請求，記為錯誤，下次再試。"""
+    mk, last = Market(DAYS), DAYS[-1]
+    p = make(tmp_path, mk)
+    p.run(DAYS[0], DAYS[-2], fetch_holidays=False)
+    calls = []
+    p2 = make(tmp_path, mk)
+    p2.broker_fn = _fubon(mk, lambda c, d: d, calls, raise_for=set(CODES))
+    p2.run(last, last, fetch_holidays=False)
+    u = p2.store.read_quality(last)["units"]["broker_top/ALL"]
+    assert u["status"] == "error" and "不再請求富邦" in u["detail"], u
+    assert len(calls) == 1
+
+
+def test_unreadable_page_date_stops_this_run(tmp_path):
+    """第一頁讀不到最後更新日（可能改版）：那一頁隔離留證據，其餘不抓。"""
+    mk, last = Market(DAYS), DAYS[-1]
+    p = make(tmp_path, mk)
+    p.run(DAYS[0], DAYS[-2], fetch_holidays=False)
+    calls = []
+    p2 = make(tmp_path, mk)
+    p2.broker_fn = _fubon(mk, lambda c, d: None, calls)
+    p2.run(last, last, fetch_holidays=False)
+    assert len(calls) == 1
+    assert status(p2, last)["broker_top/ALL"] == "quarantined"
+
+
+def test_published_counter_and_rerun(tmp_path):
+    """n_published 只算本次新發布的；全部走快取時是 0（daily 據此決定不重建網站）。"""
+    mk = Market(DAYS[:3])
+    p = make(tmp_path, mk, now=lambda: datetime.combine(DAYS[2], datetime.min.time(), tzinfo=TPE) + timedelta(hours=30))
+    p.run(DAYS[0], DAYS[2], fetch_holidays=False)
+    assert p.n_published == 3 * (6 + len(CODES))           # 每天 6 個單位（測試沒有鉅額交易來源）＋ 每檔股票
+    p2 = make(tmp_path, mk, now=lambda: datetime.combine(DAYS[2], datetime.min.time(), tzinfo=TPE) + timedelta(hours=30))
+    p2.run(DAYS[0], DAYS[2], fetch_holidays=False)
+    assert p2.n_published == 0

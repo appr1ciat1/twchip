@@ -1,0 +1,82 @@
+name: trigger
+
+# 部署 Cloudflare Worker（trigger/）。它依排程呼叫 daily，取代不可靠的 GitHub 排程（docs/DESIGN.md §13）。
+# 只在手動執行時部署：Worker 很少需要改，改完再手動跑一次即可。
+#
+# 需要的 Secrets：
+#   CLOUDFLARE_API_TOKEN    權限要包含 Account → Workers Scripts → Edit（原本的 Pages Edit 保留）
+#   CLOUDFLARE_ACCOUNT_ID
+#   TWCHIP_DISPATCH_TOKEN   GitHub fine-grained token：只授權這個 repo，Actions = Read and write，其他全部不給
+on:
+  workflow_dispatch:
+    inputs:
+      test_dispatch:
+        description: "部署後立刻觸發一次 daily，確認 token 能用"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DISPATCH_TOKEN: ${{ secrets.TWCHIP_DISPATCH_TOKEN }}
+      REPO: ${{ github.repository }}
+      WRANGLER: npx --yes wrangler@4.158.0
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 檢查必要設定
+        run: |
+          for n in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID DISPATCH_TOKEN; do
+            v="${!n}"
+            if [ -z "$v" ]; then echo "::error::缺少 Secret：${n/DISPATCH_TOKEN/TWCHIP_DISPATCH_TOKEN}"; exit 1; fi
+            if printf %s "$v" | grep -q '[[:space:]]'; then
+              echo "::error::Secret ${n/DISPATCH_TOKEN/TWCHIP_DISPATCH_TOKEN} 含有空白或換行，請重新貼上（只貼一行）"; exit 1
+            fi
+          done
+
+      - name: Worker 單元測試
+        run: node --test trigger/worker.test.mjs
+
+      - name: 確認 GitHub token 讀得到 daily
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $DISPATCH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/actions/workflows/daily.yml")
+          if [ "$code" != 200 ]; then
+            echo "::error::TWCHIP_DISPATCH_TOKEN 讀不到 daily（HTTP $code）。請確認 token 授權了 $REPO，且 Actions 權限是 Read and write"
+            exit 1
+          fi
+
+      - name: 部署 Worker
+        run: $WRANGLER deploy --config trigger/wrangler.toml
+
+      - name: 設定 Worker 的 GH_TOKEN
+        run: printf %s "$DISPATCH_TOKEN" | $WRANGLER secret put GH_TOKEN --config trigger/wrangler.toml
+
+      - name: 觸發一次 daily（選用）
+        if: inputs.test_dispatch
+        run: |
+          code=$(curl -s -o /tmp/resp -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $DISPATCH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/actions/workflows/daily.yml/dispatches" \
+            -d '{"ref":"main","inputs":{"trigger":"worker","lookback":"10"}}')
+          if [ "$code" != 200 ] && [ "$code" != 204 ]; then
+            echo "::error::觸發失敗（HTTP $code）：$(head -c 300 /tmp/resp)。token 的 Actions 權限要是 Read and write"
+            exit 1
+          fi
+          echo "已觸發 daily。到 Actions → daily 會看到一筆新的執行。"

@@ -1,0 +1,17 @@
+# twchip 每日更新觸發器。部署：GitHub Actions → trigger（.github/workflows/trigger.yml）。
+name = "twchip-trigger"
+main = "worker.js"
+compatibility_date = "2026-09-01"
+workers_dev = false     # 不開對外網址：這個 Worker 只靠排程運作
+preview_urls = false
+
+[triggers]
+# Cloudflare 的排程用 UTC，而且星期的 1 代表「星期日」（和 GitHub 不同），所以一律寫名稱。
+# UTC 08:17–16:17 MON–FRI = 台北 16:17 到隔日 00:17，每小時一次，一個交易日 9 次。
+# UTC 02:17 SAT = 台北週六 10:17，補跑一次。
+crons = ["17 8-16 * * MON-FRI", "17 2 * * SAT"]
+
+[vars]
+GH_REPO = "appr1ciat1/twchip"
+GH_WORKFLOW = "daily.yml"
+GH_REF = "main"

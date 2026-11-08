@@ -1,16 +1,22 @@
 name: daily
 
-# 平日台北 16:17 到隔日 00:17 每小時一次，週六上午補跑一次。
-# 重複執行無害：待辦由資料狀態決定，已發布的單位直接走快取。
+# 主要觸發：Cloudflare Worker（trigger/），平日台北 16:17 到隔日 00:17 每小時一次，週六 10:17 補跑一次。
+# GitHub 自己的排程會在高負載時被丟棄（實測一天 9 次只觸發 1 次），所以只留作備援：
+# 平日台北 00:47、週六 10:47 各一次。
+# 重複執行無害：待辦由資料狀態決定，已發布的單位直接走快取，不會對資料來源送出請求。
+# 對資料來源的請求量與控制方式見 docs/DESIGN.md §13。
 on:
   schedule:
-    - cron: "17 8-16 * * 1-5"
-    - cron: "17 2 * * 6"
+    - cron: "47 16 * * 1-5"
+    - cron: "47 2 * * 6"
   workflow_dispatch:
     inputs:
       lookback:
         description: "往回檢查幾個日曆日"
         default: "10"
+      trigger:
+        description: "觸發來源（Worker 填 worker；手動執行保持 manual）"
+        default: "manual"
 
 concurrency:
   group: twchip-data          # 同時只能有一個工作在寫資料
@@ -18,12 +24,20 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write              # 有新資料時觸發 pages（workflow_dispatch 可由 GITHUB_TOKEN 觸發）
+
+# 明確指定 bash 才會開啟 pipefail
+defaults:
+  run:
+    shell: bash
 
 jobs:
   update:
-    # 開關：repo 的 Variable TWCHIP_DAILY 設為 on 才會依排程執行（手動執行不受限）。
-    # 這樣在 probe 驗證、回補完成之前，排程不會自動跑、也不會寄失敗通知。
-    if: vars.TWCHIP_DAILY == 'on' || github.event_name == 'workflow_dispatch'
+    # 開關：repo 的 Variable TWCHIP_DAILY 設為 on 才會執行排程與 Worker 觸發；你在網頁上手動執行不受限。
+    # Worker 用的也是 workflow_dispatch，所以靠 inputs.trigger 區分，否則關掉開關也擋不住 Worker。
+    if: >-
+      vars.TWCHIP_DAILY == 'on' ||
+      (github.event_name == 'workflow_dispatch' && inputs.trigger != 'worker')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -52,11 +66,22 @@ jobs:
         run: echo "ts=$(date +%s)" >> "$GITHUB_OUTPUT"
 
       - name: 抓取、驗證、發布
+        id: run
         run: twchip run --lookback ${{ inputs.lookback || 10 }}
 
       - name: 上傳到 Hugging Face（失敗也要上傳原始回應與品質報告）
+        id: push
         if: always() && steps.start.outputs.ts != ''
         run: twchip hf-push --since ${{ steps.start.outputs.ts }} --message "daily $(date -u +%F_%H%M)"
+
+      - name: 有新資料才重建網站
+        # 沒有新發布的單位就不部署，避免每小時都在 Cloudflare 產生一次相同內容的部署。
+        if: >-
+          always() && steps.push.outcome == 'success' &&
+          steps.run.outputs.published != '' && steps.run.outputs.published != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --ref "${{ github.ref_name }}" -R "${{ github.repository }}"
 
       - name: 狀態
         if: always()

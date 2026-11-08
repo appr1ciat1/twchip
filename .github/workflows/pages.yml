@@ -1,6 +1,6 @@
 name: pages
 
-# daily 或 backfill 結束後重新產生網站，部署到 Cloudflare Pages。
+# 重新產生網站，部署到 Cloudflare Pages。觸發時機：daily 有新資料時呼叫、backfill 結束後、手動執行。
 # 網站前面由 Cloudflare Access 保護：只有指定的 Google 帳號登入後才看得到（docs/DESIGN.md §12）。
 #
 # 安全順序（任何一步沒確認，就不部署資料）：
@@ -13,7 +13,7 @@ name: pages
 # 不使用任何 GitHub artifact：公開 repo 的 artifact 任何 GitHub 使用者都能下載。
 on:
   workflow_run:
-    workflows: [daily, backfill]
+    workflows: [backfill]
     types: [completed]
   workflow_dispatch: {}
 
@@ -32,11 +32,7 @@ defaults:
 
 jobs:
   deploy:
-    # daily 被開關略過時不部署；backfill 與手動執行一律部署。
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.name == 'backfill' ||
-      vars.TWCHIP_DAILY == 'on'
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.name == 'backfill'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -67,6 +63,12 @@ jobs:
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::error::缺少 Secrets：CLOUDFLARE_API_TOKEN 或 CLOUDFLARE_ACCOUNT_ID"; exit 1
           fi
+          # 貼上時多帶的換行或空白會讓 wrangler 報「invalid header value」，訊息很難懂，這裡先講清楚
+          for n in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            if printf %s "${!n}" | grep -q '[[:space:]]'; then
+              echo "::error::Secret $n 含有空白或換行，請重新貼上（只貼一行）"; exit 1
+            fi
+          done
 
       - name: 建立 Cloudflare Pages 專案（已存在就略過）
         run: $WRANGLER pages project create "$PROJECT" --production-branch=main || echo "專案已存在，或建立失敗；下一步部署會顯示原因"

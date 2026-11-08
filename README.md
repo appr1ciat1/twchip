@@ -45,7 +45,24 @@
 6. Actions → **backfill** 分段回補；每段結束後 **pages** 會自動部署網站。
 7. 新增 Variable `TWCHIP_DAILY` = `on`，打開每日排程與每週稽核。在這之前排程只會顯示 skipped。
 
-之後 **daily** 平日每小時執行，**pages** 隨之更新網站，**audit** 每週日抽樣重抓比對，**keepalive** 每月保持 repo 活動。
+8. 部署觸發器：照「每日觸發」一節設定，再到 Actions → **trigger** → Run workflow。
+
+之後 **daily** 由 Cloudflare Worker 平日每小時觸發，有新資料時呼叫 **pages** 更新網站；
+**audit** 每週日抽樣重抓比對，**keepalive** 每月保持 repo 活動。
+
+## 每日觸發
+
+GitHub 自己的排程在高負載時會被丟棄（實測一天 9 次只觸發 1 次），所以由 Cloudflare Worker（`trigger/`）
+準時觸發 daily，GitHub 排程只當備援。對資料來源的請求量與控制方式見 `docs/DESIGN.md` §13。
+
+| 設定 | 種類 | 值 |
+|---|---|---|
+| `TWCHIP_DISPATCH_TOKEN` | Secret | GitHub fine-grained token：只選這個 repo，權限只給 Actions = Read and write |
+| `CLOUDFLARE_API_TOKEN` | Secret | 同網站用的那一個，另外加上 Account → Workers Scripts → Edit |
+
+部署：Actions → **trigger** → Run workflow（第一次建議勾選「部署後立刻觸發一次 daily」）。
+Worker 的執行紀錄在 Cloudflare → Workers & Pages → `twchip-trigger` → Cron Events。
+`TWCHIP_DAILY` 不是 `on` 時，Worker 觸發的 daily 會被略過。
 
 ## 指令
 
