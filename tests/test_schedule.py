@@ -119,3 +119,18 @@ def test_fetcher_counts_every_attempt(tmp_path, monkeypatch):
 def test_worker_unit_tests():
     r = subprocess.run(["node", "--test", "trigger/worker.test.mjs"], cwd=ROOT, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+
+
+# GitHub 已棄用 Node 20 的 action。這些版本經查證 action.yml 為 runs.using: node24（2026-11-08）。
+NODE24 = {"actions/checkout": 6, "actions/setup-python": 6, "actions/setup-node": 6, "actions/upload-artifact": 6}
+
+
+def test_actions_run_on_node24():
+    seen = set()
+    for p in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        for m in re.finditer(r"uses:\s*([\w.-]+/[\w.-]+)@v(\d+)", p.read_text(encoding="utf-8")):
+            name, major = m.group(1), int(m.group(2))
+            assert name in NODE24, f"{p.name}：{name} 尚未確認執行環境，請先查它的 action.yml"
+            assert major >= NODE24[name], f"{p.name}：{name}@v{major} 仍是 Node 20"
+            seen.add(name)
+    assert seen == set(NODE24)

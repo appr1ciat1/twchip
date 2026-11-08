@@ -354,8 +354,50 @@ legacy/                                                   舊專案資料（含�
   靜態網站自己做密碼框沒有用，因為資料檔可以直接下載。
 - Access 要同時保護兩組網址：正式網址 `<專案>.pages.dev`，以及預覽網址 `*.<專案>.pages.dev`
   （每次部署都有一個獨立網址，舊的部署網址會一直保留）。
+  兩組放在**同一個** Access 應用程式、共用同一條規則，不會出現「一組改了、另一組忘了改」的破口。
 - `_headers` 加 `X-Robots-Tag: noindex`、`robots.txt` 禁止收錄。這是輔助措施，不取代 Access。
 - 不使用任何 GitHub artifact。公開 repo 的 artifact，任何 GitHub 使用者都能下載。
+
+**目前的設定（2026-11-06 實際完成）。**
+
+| 項目 | 值 |
+|---|---|
+| Pages 專案 | `twchip`，正式網址 `https://twchip.pages.dev` |
+| Zero Trust 團隊網域 | `jolly-river-3ece.cloudflareaccess.com`（Cloudflare 自動產生） |
+| Access 應用程式 | 一個，兩組 Public hostname：`twchip.pages.dev` 與 `*.twchip.pages.dev` |
+| 登入方式 | 只有 Google，開啟 Instant Auth |
+| 規則 | Allow，Include → Emails → 擁有者的 Gmail |
+| Google OAuth | 專案 `twchip-login`；Audience = External、狀態 Testing、Test users 只有擁有者 |
+
+Google 的發布狀態刻意維持 Testing：只有 Test users 名單上的帳號能通過 Google 登入，等於在 Access 規則之外再多一道鎖。
+
+**實際設定步驟與踩過的坑。** 依序：
+
+1. Zero Trust → Get started，選 Free 方案。Free 方案仍要填付款資料，官方說明不會收費。
+   團隊網域可能是自動產生的名稱，之後 Google 的網址要以它為準（Settings → Team name and domain 可查）。
+2. Google Cloud：OAuth consent screen → Audience 加 Test users → 建立 Web application 用戶端：
+   - Authorized JavaScript origins：`https://<團隊網域>`（結尾不能有 `/`）
+   - Authorized redirect URIs：`https://<團隊網域>/cdn-cgi/access/callback`
+   - 坑：一開始照自己取的團隊名稱填，實際網域不同，出現 `redirect_uri_mismatch`。
+     解法是看 Google 錯誤頁的「要求詳情」，裡面的 `redirect_uri=` 就是正確值，原樣貼回。改完約 5 分鐘生效。
+3. Zero Trust → Integrations → Identity providers → Add → Google，填 Client ID 與 Secret，按 Test 應顯示成功。
+4. 建立保護：Access 新增應用程式時，網域下拉選單只列出自己帳號的網域，**選不到 `pages.dev`**。
+   要從 Pages 專案進去：Workers & Pages → `twchip` → Settings → General → Preview access → **Restrict previews**。
+   這會自動建立一個保護 `*.twchip.pages.dev` 的應用程式，但它**不保護正式網址**。
+   做法：到 Zero Trust 編輯這個應用程式，把那一列的 Subdomain `*` 清空（變成正式網址），
+   再按 **Add public hostname** 加一列 Subdomain `*`、Domain `twchip.pages.dev`。
+   坑：Subdomain 欄位文字靠右對齊，`*` 擠在最右邊，看起來像空的。
+5. 同一個應用程式：Login methods 只勾 Google；Policies 把自動建立的 `Allow Members - Cloudflare Pages`
+   改成 Include → Emails → 擁有者的 Gmail。
+6. 驗證：每個網址各開一個新的無痕視窗（同一個無痕視窗登入過一次，後面就測不出來），
+   `twchip.pages.dev`、`guard.twchip.pages.dev`、任一個部署網址都應直接跳到 Google 登入；
+   pages 工作流程的「確認保護生效」每行都是「受保護」。全部通過才設 `TWCHIP_SITE_LIVE=yes`。
+
+其他坑：
+- `CLOUDFLARE_API_TOKEN` 貼進 GitHub 時多了一行，wrangler 只報「invalid header value」。
+  現在 pages 與 trigger 工作流程會先檢查 Secret 是否含空白或換行。
+- Pages 的 Preview access 之後仍顯示「Restrict previews」按鈕，看起來像沒啟用。這沒關係，
+  保護由 Zero Trust 的網址規則決定，以實際測試為準。
 
 **部署的安全順序（`pages.yml`）。** 任何一步沒確認就不部署資料，寧可擋錯也不外洩。
 

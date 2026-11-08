@@ -85,11 +85,22 @@ twchip bsr CODE                               證交所日報表人工稽核（�
 
 | 設定 | 種類 | 值 |
 |---|---|---|
-| `CLOUDFLARE_API_TOKEN` | Secret | 權限：Account → Cloudflare Pages → Edit |
+| `CLOUDFLARE_API_TOKEN` | Secret | 權限：Account → Cloudflare Pages → Edit，以及 Account → Workers Scripts → Edit（觸發器用） |
 | `CLOUDFLARE_ACCOUNT_ID` | Secret | Cloudflare 帳號 ID |
 | `TWCHIP_CF_PROJECT` | Variable（選用） | Pages 專案名稱，預設 `twchip` |
 | `TWCHIP_SITE_HOST` | Variable | 專案的網址，例如 `twchip.pages.dev`（名稱被占用時 Cloudflare 會加後綴，以實際為準） |
 | `TWCHIP_SITE_LIVE` | Variable | Access 設定好、確認未登入會被擋下之後才設成 `yes`。之前只會部署不含資料的佔位頁 |
+
+Access 設定順序（細節與踩過的坑見 `docs/DESIGN.md` §12）：
+
+1. Zero Trust → Get started（Free 方案）。記下團隊網域，例如 `xxx.cloudflareaccess.com`。
+2. Google Cloud 建 OAuth 用戶端（Web application）。Redirect URI 是 `https://<團隊網域>/cdn-cgi/access/callback`；
+   Audience 保持 Testing，Test users 只放自己。
+3. Zero Trust → Integrations → Identity providers → Google，按 Test 確認。
+4. Pages 專案 → Settings → General → **Restrict previews**，再到 Zero Trust 編輯它建立的應用程式：
+   兩組 Public hostname，`<專案>.pages.dev`（Subdomain 空白）與 `*.<專案>.pages.dev`。
+5. 同一個應用程式：登入方式只留 Google；規則改成 Emails → 自己的 Gmail。
+6. 無痕視窗逐一確認正式網址與預覽網址都跳到登入頁，pages 的「確認保護生效」全部「受保護」，再設 `TWCHIP_SITE_LIVE=yes`。
 
 網站內容：
 
