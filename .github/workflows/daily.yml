@@ -50,6 +50,8 @@ jobs:
       TWCHIP_F4_TOL: ${{ vars.TWCHIP_F4_TOL }}
       TWCHIP_F4_TOL_TWSE: ${{ vars.TWCHIP_F4_TOL_TWSE }}
       TWCHIP_F4_TOL_TPEX: ${{ vars.TWCHIP_F4_TOL_TPEX }}
+      # 富邦當天幾點前不試抓（未設定時 21:00；設成 off 停用）。見 docs/DESIGN.md §13.1。
+      TWCHIP_FUBON_NOT_BEFORE: ${{ vars.TWCHIP_FUBON_NOT_BEFORE || '21:00' }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6

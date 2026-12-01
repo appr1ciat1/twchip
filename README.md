@@ -63,6 +63,8 @@ GitHub 自己的排程在高負載時會被丟棄（實測一天 9 次只觸發 
 部署：Actions → **trigger** → Run workflow（第一次建議勾選「部署後立刻觸發一次 daily」）。
 Worker 的執行紀錄在 Cloudflare → Workers & Pages → `twchip-trigger` → Cron Events。
 `TWCHIP_DAILY` 不是 `on` 時，Worker 觸發的 daily 會被略過。
+富邦分點在交易日當天 21:00 前不請求（過去實測都在 21:00 後才更新）。要調整就新增 Variable
+`TWCHIP_FUBON_NOT_BEFORE`，例如 `20:30`；設成 `off` 停用。
 
 ## 指令
 

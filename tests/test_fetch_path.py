@@ -50,7 +50,7 @@ def test_t86_end_to_end_writes_raw(tmp_path):
     assert p.served_date == D and len(p.df) == 1
     files = raw.list("twse_t86", D)
     assert len(files) == 1 and gzip.decompress(files[0].read_bytes()) == body
-    logs = list((tmp_path / "raw" / "_log").glob("*.jsonl"))
+    logs = list((tmp_path / "raw" / "_log").rglob("*.jsonl"))
     rec = json.loads(logs[0].read_text().splitlines()[-1])
     assert rec["source"] == "twse_t86" and rec["status"] == 200
     # 同內容再抓一次：不產生新檔，位元組完全相同（mtime=0）
@@ -73,3 +73,16 @@ def test_retry_then_success_and_hard_failure(tmp_path, monkeypatch):
     fx2, _ = make_fetcher(tmp_path, FakeHTTP(lambda u, p: b"x", statuses=[503, 503, 503]))
     with pytest.raises(FetchError):
         twse.fetch_t86(fx2, D)
+
+
+def test_request_log_one_file_per_run(tmp_path, monkeypatch):
+    """每次執行寫自己的日誌檔。一天一個檔會在上傳時互相覆蓋（daily 不下載 raw）。"""
+    monkeypatch.setenv("GITHUB_RUN_ID", "111")
+    a = RawStore(tmp_path)
+    a.put("twse_t86", D, "k", b"x", "json")
+    monkeypatch.setenv("GITHUB_RUN_ID", "222")
+    b = RawStore(tmp_path)
+    b.put("twse_t86", D, "k", b"x", "json")
+    logs = sorted((tmp_path / "raw" / "_log").rglob("*.jsonl"))
+    assert len(logs) == 2 and logs[0] != logs[1]
+    assert {p.name.split("_")[-1] for p in logs} == {"111.jsonl", "222.jsonl"}

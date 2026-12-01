@@ -265,6 +265,11 @@ class Pipeline:
                            or [pd.DataFrame()], ignore_index=True)
         if quotes.empty:
             return {"status": "blocked", "detail": "quotes 尚未發布"}
+        ready = self.cfg.fubon_ready_at(d)
+        if ready is not None and not force and self.now() < ready:
+            # 富邦當天還沒更新的時段：不發任何請求（DESIGN §13.1）
+            return {"status": "not_published", "detail": f"富邦 {ready:%H:%M} 前不試抓",
+                    "stocks": prev_rep.get("stocks", {}), "exempt": {c: "當日無成交" for c in exempt}}
         qidx = quotes.drop_duplicates("code").set_index("code")
         prev = self.store.read_curated("broker_top", "ALL", self.cal.previous_trading_day(d))
         ref = self._t5_reference(d, quotes)

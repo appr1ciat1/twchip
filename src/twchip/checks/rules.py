@@ -74,6 +74,9 @@ def generic(p: Parsed, d: date, dataset: str, recent_counts: list[int],
 
 # ---------------------------------------------------------------- quotes
 
+Q4_MIN_SHARES = 20_000
+
+
 def quotes(df: pd.DataFrame, prev: Optional[pd.DataFrame]) -> list[CheckResult]:
     out = []
     t = df[(df["volume_shares"].fillna(0) > 0) & df[["open", "high", "low", "close"]].notna().all(axis=1)]
@@ -93,12 +96,15 @@ def quotes(df: pd.DataFrame, prev: Optional[pd.DataFrame]) -> list[CheckResult]:
                    int(m3.sum()), _ex(j3, m3, ["code", "close", "pclose"])))
     else:
         out.append(skip("Q2", "收盤 − 漲跌 = 前日收盤", "W", "無前日"))
-    v = t[(t["value_twd"].fillna(0) > 0)]
+    # 官方成交股數、金額含零股與盤後定價，最高、最低只看整股盤中。成交很少的股票，零股成交價可以落在
+    # 整股區間外，均價就會超出 [最低, 最高]，但資料是對的（2026-11-27：17 檔，全部 < 17 張，見 DESIGN §4.2）。
+    # 所以只檢查成交 ≥ Q4_MIN_SHARES 股的股票。
+    v = t[(t["value_twd"].fillna(0) > 0) & (t["volume_shares"] >= Q4_MIN_SHARES)]
     avg = v["value_twd"].astype(float) / v["volume_shares"].astype(float)
     m4 = (avg < v["low"].astype(float) * 0.995) | (avg > v["high"].astype(float) * 1.005)
     rate = float(m4.mean()) if len(v) else 0.0
     out.append((ok if rate <= 0.01 else bad)("Q4", "均價（金額/股數）落在 [最低, 最高]", "B",
-               f"{int(m4.sum())}/{len(v)} 檔不符（容許 1%）", int(m4.sum()),
+               f"{int(m4.sum())}/{len(v)} 檔不符（成交 ≥ {Q4_MIN_SHARES // 1000} 張；容許 1%）", int(m4.sum()),
                _ex(v, m4, ["code", "low", "high", "value_twd", "volume_shares"])))
     return out
 

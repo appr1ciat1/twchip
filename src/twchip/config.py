@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, time as dtime
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -59,8 +60,21 @@ class Config:
     # 這麼多小時才抓。證據：舊專案 2026-07-03 起改為當晚約 20:00~22:40 抓上櫃外資持股，
     # 7/3~8/26 每天 40%~70% 的股票持股數比定稿值少（中位數 0.26%）；改在 23:00 後或隔日抓的日子全部吻合。
     settle_hours: dict = field(default_factory=lambda: {("foreign_holdings", "TPEX"): 24.0})
+    # 富邦分點：交易日當天這個時間（台北）之前不發任何請求。空字串或 off = 不限制。
+    # 證據（DESIGN §13.1）：2026-11-09 起 10 個交易日，20:17 以前的觸發一次都沒抓到富邦當日資料，
+    # 21:17 抓到 9 天、22:17 抓到 1 天。每次觸發先試抓 2 檔，16:17~20:17 每天白打約 10 次。
+    # 只限制「當天」：回頭補抓前幾天（lookback、週六補跑）不受影響。
+    fubon_not_before: str = field(default_factory=lambda: os.environ.get("TWCHIP_FUBON_NOT_BEFORE", "21:00"))
     # 人工豁免清單（放在 repo，受版本控制）。格式見 waivers.json。
     waivers_path: Path = field(default_factory=lambda: Path(os.environ.get("TWCHIP_WAIVERS") or "waivers.json"))
+
+    def fubon_ready_at(self, d) -> Optional[datetime]:
+        """交易日 d 最早可以向富邦請求的時間；不限制時回傳 None。"""
+        t = (self.fubon_not_before or "").strip()
+        if t.lower() in ("", "off", "0", "none"):
+            return None
+        hh, mm = (int(x) for x in t.split(":"))
+        return datetime.combine(d, dtime(hh, mm), tzinfo=TPE)
 
     def f4_tol_for(self, market: str) -> float:
         """F4 門檻，越具體的設定優先：TWCHIP_F4_TOL_{市場} → TWCHIP_F4_TOL → 依市場的校正值。

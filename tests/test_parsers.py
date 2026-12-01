@@ -209,3 +209,18 @@ def test_block_k2_ignores_codes_outside_project_scope():
     assert "2887Z1" in r["K2b"].detail
     r = {x.id: x for x in rules.block_trades(df, pd.DataFrame({"code": ["1101"], "volume_shares": [1]}), ex)}
     assert r["K2"].status == "fail" and r["K2"].level == "B"
+
+
+def test_q4_ignores_thin_odd_lot_trading():
+    """2026-11-27：成交很少的股票，零股成交價在整股區間外，均價超出 [最低, 最高]，但資料正確。"""
+    import pandas as pd
+    from twchip.checks import rules
+    base = {"open": 100.0, "high": 100.0, "low": 99.0, "close": 100.0, "change": 0.0, "ex_right": False}
+    rows = [{"code": f"{1100 + i}", "volume_shares": 1_000_000, "value_twd": 99_500_000, **base} for i in range(60)]
+    thin = [{"code": f"{6900 + i}", "volume_shares": 8_656, "value_twd": 8_656 * 103, **base} for i in range(3)]
+    q4 = lambda df: {r.id: r for r in rules.quotes(df, None)}["Q4"]  # noqa: E731
+    r = q4(pd.DataFrame(rows + thin))
+    assert r.status == "pass" and r.n_bad == 0               # 成交 < 20 張不檢查
+    big = [dict(x, volume_shares=1_000_000, value_twd=103_000_000) for x in thin]
+    r = q4(pd.DataFrame(rows + big))
+    assert r.status == "fail" and r.n_bad == 3               # 成交量大的股票照樣擋（3/63 > 1%）

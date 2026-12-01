@@ -383,6 +383,36 @@ def test_fubon_not_updated_stops_after_two_pages(tmp_path):
     assert len(calls2) == len(CODES) and p3.n_published == len(CODES)
 
 
+def test_fubon_not_requested_before_ready_time(tmp_path):
+    """當天 21:00 前完全不向富邦請求；21:00 後照常；回頭補抓前幾天不受限制。"""
+    mk, last = Market(DAYS), DAYS[-1]
+    at = lambda h, m=17: (lambda: datetime.combine(last, datetime.min.time(), tzinfo=TPE)  # noqa: E731
+                          + timedelta(hours=h, minutes=m))
+    calls = []
+    p = make(tmp_path, mk, now=at(20))                     # 20:17
+    p.broker_fn = _fubon(mk, lambda c, d: d, calls)
+    p.run(DAYS[0], last, fetch_holidays=False)
+    u = p.store.read_quality(last)["units"]["broker_top/ALL"]
+    assert u["status"] == "not_published" and "21:00 前不試抓" in u["detail"], u
+    assert not [c for c in calls if c[1] == last]           # 當天 0 次請求
+    assert status(p, DAYS[-2])["broker_top/ALL"] == "published"   # 前一天照常補抓
+    assert not any("broker_top" in i for i in p.overdue())  # 未超過 SLA，不告警
+    calls2 = []
+    p2 = make(tmp_path, mk, now=at(21))                    # 21:17
+    p2.broker_fn = _fubon(mk, lambda c, d: d, calls2)
+    p2.run(last, last, fetch_holidays=False)
+    assert status(p2, last)["broker_top/ALL"] == "published" and len(calls2) == len(CODES)
+
+
+@pytest.mark.parametrize("v", ["", "off"])
+def test_fubon_ready_time_can_be_disabled(tmp_path, monkeypatch, v):
+    monkeypatch.setenv("TWCHIP_FUBON_NOT_BEFORE", v)
+    mk, last = Market(DAYS), DAYS[-1]
+    p = make(tmp_path, mk, now=lambda: datetime.combine(last, datetime.min.time(), tzinfo=TPE) + timedelta(hours=17))
+    p.run(DAYS[0], last, fetch_holidays=False)
+    assert status(p, last)["broker_top/ALL"] == "published"
+
+
 def test_one_stale_page_is_still_quarantined(tmp_path):
     """只有一檔拿到舊頁面、下一檔是當天：那是資料錯誤（隔離），其他照常抓完。"""
     mk, last = Market(DAYS), DAYS[-1]

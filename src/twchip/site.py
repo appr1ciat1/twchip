@@ -126,7 +126,7 @@ def build(cfg: Config, out: Path, include_broker: bool = True) -> dict:
 
     # ---------- 股票清單：近 60 個交易日出現過的代號，名稱取最新
     since = days[max(0, len(days) - 60)]
-    stocks = con.sql(f"""select code, arg_max(name, date) name, arg_max(market, date) market
+    stocks = con.sql(f"""select code, arg_max(name, date) as name, arg_max(market, date) market
                          from quotes where date >= '{since}' group by code order by code""").df()
     _dump({"fields": ["code", "name", "market"], "rows": stocks.values.tolist()}, out / "data" / "stocks.json")
 
@@ -148,9 +148,9 @@ def build(cfg: Config, out: Path, include_broker: bool = True) -> dict:
             q0 as (select code, market, close c0 from quotes where date = '{prev}')
             {", h1 as (select code, market, foreign_ratio r1 from foreign_holdings where date = '" + str(d1) + "')" if fh else ""}
             {", h0 as (select code, market, foreign_ratio r0 from foreign_holdings where date = '" + str(prev) + "')" if fh and prev else ""}
-            select f.code, coalesce(q1.name, s.name) name, f.market,
+            select f.code, coalesce(q1.name, s.name) as name, f.market,
                    round(fn/1000) foreign_lots, round(tn/1000) trust_lots, round(dn/1000) dealer_lots,
-                   round(tot/1000) total_lots, q1.c1 close,
+                   round(tot/1000) total_lots, q1.c1 as close,
                    case when q0.c0 > 0 then round((q1.c1/q0.c0 - 1)*100, 2) end chg_pct,
                    {"h1.r1" if fh else "null"} foreign_ratio,
                    {"round(h1.r1 - h0.r0, 2)" if fh and prev else "null"} foreign_ratio_chg

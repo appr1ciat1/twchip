@@ -59,6 +59,7 @@
       <div class="chart-box"><h3>收盤價</h3><canvas id="c-price"></canvas></div>
       <div class="chart-box"><h3>三大法人買賣超（張）</h3><canvas id="c-flow"></canvas></div>
       <div class="chart-box" id="box-fr"><h3>外資持股比率（%）</h3><canvas id="c-fr"></canvas></div>
+      <p id="s-nobroker" class="note" hidden></p>
       <div id="s-broker" hidden>
         <div class="row-between">
           <h3>主力進出前 15 名（張）</h3>
@@ -74,6 +75,7 @@
     <!-- 券商分點 -->
     <section id="tab-broker" class="tab" hidden>
       <p class="note">只含分點進入追蹤股票前 15 名的日子。沒上榜的日子沒有資料，<b>不是 0</b>。分點以代號識別，名稱取最新一次。勾選分點左邊的方框可以釘選，釘選的排在最前面。釘選存在這個瀏覽器裡，換瀏覽器或裝置不會同步。</p>
+      <p id="b-cover" class="note"></p>
       <div class="controls">
         <label>找分點 <input id="b-q" placeholder="名稱或代號"></label>
         <label><input type="checkbox" id="b-only"> 只看釘選</label>

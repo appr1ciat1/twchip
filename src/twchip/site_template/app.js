@@ -131,6 +131,12 @@ async function showStock(code) {
 
   const b = d.broker;
   $("#s-broker").hidden = !b;
+  // 沒有分點表時要說清楚原因：分點資料只涵蓋追蹤清單裡的股票，其他股票不是「沒有分點買賣」
+  const tracked = (META.broker_codes || []).includes(d.code);
+  $("#s-nobroker").hidden = !!b || !META.broker;
+  $("#s-nobroker").textContent = tracked
+    ? `${d.code} 在分點追蹤清單裡，但目前還沒有分點資料。`
+    : `分點資料只涵蓋每日追蹤的 ${(META.broker_codes || []).length} 檔股票，${d.code} ${d.name} 不在其中，所以這裡沒有主力進出表。這不代表沒有分點買賣。`;
   if (b) {
     const sel = $("#s-bdate"), dates = Object.keys(b.days).sort().reverse();
     sel.innerHTML = dates.map((x) => `<option>${x}</option>`).join("");
@@ -167,7 +173,14 @@ function savePins(s) { PINS = s; localStorage_set(PIN_STORE, JSON.stringify([...
 let BKEY = null;   // 目前右邊顯示的分點；搜尋框與開關的事件都讀它，不綁死第一次開啟時的分點
 async function showBroker(key) {
   BKEY = key;
-  if (!BROKERS) BROKERS = await get("broker/index.json");
+  if (!BROKERS) {
+    BROKERS = await get("broker/index.json");
+    const codes = BROKERS.tracked_codes || META.broker_codes || [];
+    const nm = Object.fromEntries(STOCKS.map((r) => [r[0], r[1]]));
+    $("#b-cover").textContent = `分點資料只涵蓋每日追蹤的 ${codes.length} 檔股票：`
+      + codes.map((c) => `${c} ${nm[c] || ""}`.trim()).join("、")
+      + "。其他股票沒有分點資料，所以不會出現在任何分點底下，這不是 0。";
+  }
   const F = Object.fromEntries(BROKERS.fields.map((f, i) => [f, i]));
   const q = $("#b-q"), only = $("#b-only");
   if (!q.dataset.bound) { q.addEventListener("input", () => showBroker(BKEY)); q.dataset.bound = 1; }

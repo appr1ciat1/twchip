@@ -100,9 +100,12 @@ def test_browser(site):
             page.goto(base + "#stock/1101")
             page.wait_for_function("document.querySelector('#s-title').textContent.startsWith('1101')")
             assert page.locator("#s-buy tbody tr").count() == 15
+            assert page.locator("#s-nobroker").is_hidden()
             page.locator("#s-buy tbody tr").first.click()
             page.wait_for_function("location.hash.startsWith('#broker/')")
             page.wait_for_selector("#b-rows tbody tr td")
+            # 分點頁要列出涵蓋哪些股票：沒追蹤的股票不會出現在任何分點底下，不是 0
+            assert "1101" in page.text_content("#b-cover") and "不是 0" in page.text_content("#b-cover")
             _check_pins(page, base)
             page.goto(base + "#health")
             page.wait_for_selector("#h-days tbody tr td")
@@ -110,6 +113,11 @@ def test_browser(site):
             page.fill("#q", "6101")
             page.press("#q", "Enter")
             page.wait_for_function("location.hash === '#stock/6101'")
+            # 沒追蹤分點的股票（6102 不在 CODES）：說明原因，而不是默默不顯示
+            page.goto(base + "#stock/6102")
+            page.wait_for_function("document.querySelector('#s-title').textContent.startsWith('6102')")
+            assert page.locator("#s-broker").is_hidden()
+            assert page.locator("#s-nobroker").is_visible() and "不在其中" in page.text_content("#s-nobroker")
             b.close()
     finally:
         srv.shutdown()

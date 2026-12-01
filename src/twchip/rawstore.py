@@ -8,6 +8,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -25,6 +26,12 @@ class RawStore:
     def __init__(self, data_dir: Path):
         self.data_dir = Path(data_dir)
         self.root = self.data_dir / "raw"
+        # 請求日誌：每次執行一個檔（raw/_log/<UTC 日期>/<時分秒>_<執行編號>.jsonl）。
+        # 不能一天一個檔：daily 不下載 raw，每次執行都從空檔開始寫，上傳時會蓋掉同一天前幾次的日誌
+        # （2026-11-22 發現：Hugging Face 上每天只剩最後一次執行的紀錄）。
+        start = datetime.now(timezone.utc)
+        run = os.environ.get("GITHUB_RUN_ID") or str(os.getpid())
+        self.log_path = self.root / "_log" / f"{start:%Y-%m-%d}" / f"{start:%H%M%S}_{run}.jsonl"
 
     def put(self, source: str, d: date, key: str, content: bytes, ext: str,
             meta: Optional[dict] = None) -> RawRef:
@@ -36,8 +43,7 @@ class RawStore:
             tmp = p.with_suffix(p.suffix + ".tmp")
             tmp.write_bytes(gzip.compress(content, mtime=0))  # mtime=0：同內容得到同位元組
             tmp.replace(p)
-        # 每天一個日誌檔，避免單檔無限成長、每次同步都要重傳。
-        log = self.root / "_log" / f"{datetime.now(timezone.utc):%Y-%m-%d}.jsonl"
+        log = self.log_path
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps({
