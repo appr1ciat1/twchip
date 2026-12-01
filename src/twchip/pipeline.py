@@ -261,16 +261,23 @@ class Pipeline:
         cur = None if force else self.store.read_curated("broker_top", "ALL", d)
         cur_sum = None if force else self.store.read_curated("broker_top_summary", "ALL", d)
         have = set(cur["code"]) if cur is not None else set()
-        quotes = pd.concat([x for x in (self.store.read_curated("quotes", m, d) for m in MARKETS) if x is not None]
-                           or [pd.DataFrame()], ignore_index=True)
-        if quotes.empty:
-            return {"status": "blocked", "detail": "quotes 尚未發布"}
+        qs = {m: self.store.read_curated("quotes", m, d) for m in MARKETS}
+        missing = [m for m, q in qs.items() if q is None]
+        if missing:
+            # 任一市場行情未發布就等：否則該市場的股票會被誤判成「當日無成交」而豁免，之後永遠不再抓
+            # （2026-11-27：上市行情被隔離，20 檔全被豁免，分點顯示已發布但一列都沒有）。
+            return {"status": "blocked", "detail": f"quotes/{'、'.join(missing)} 尚未發布",
+                    "stocks": prev_rep.get("stocks", {})}
+        quotes = pd.concat(list(qs.values()), ignore_index=True)
         ready = self.cfg.fubon_ready_at(d)
         if ready is not None and not force and self.now() < ready:
             # 富邦當天還沒更新的時段：不發任何請求（DESIGN §13.1）
             return {"status": "not_published", "detail": f"富邦 {ready:%H:%M} 前不試抓",
                     "stocks": prev_rep.get("stocks", {}), "exempt": {c: "當日無成交" for c in exempt}}
         qidx = quotes.drop_duplicates("code").set_index("code")
+        # 先前的豁免要依目前行情重新確認：只有行情裡成交 0 股、或不在行情裡（停牌、下市）的才維持
+        exempt = {c for c in exempt if c not in qidx.index or
+                  (pd.notna(qidx.loc[c].get("volume_shares")) and qidx.loc[c]["volume_shares"] == 0)}
         prev = self.store.read_curated("broker_top", "ALL", self.cal.previous_trading_day(d))
         ref = self._t5_reference(d, quotes)
         blk = self._block_shares(d)   # None = 當日鉅額交易尚未發布 → T5 只能警告

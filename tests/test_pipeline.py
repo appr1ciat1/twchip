@@ -413,6 +413,51 @@ def test_fubon_ready_time_can_be_disabled(tmp_path, monkeypatch, v):
     assert status(p, last)["broker_top/ALL"] == "published"
 
 
+def _quotes_broken(m, d):
+    """行情違反 Q1（最低 > 收盤）而被隔離。"""
+    def f(mk):
+        p = mk.parsed("quotes", m, d)
+        p.df["low"] = p.df["high"] + 1
+        return p
+    return f
+
+
+def test_broker_waits_for_both_markets_quotes(tmp_path):
+    """2026-11-27：上市行情被隔離時，上市股票不在行情裡，不能被當成「當日無成交」豁免。
+    要等兩個市場的行情都發布才抓分點；行情修好後全部抓到。"""
+    mk, last = Market(DAYS), DAYS[-1]
+    p = make(tmp_path, mk, {("quotes", "TWSE", last): _quotes_broken("TWSE", last)})
+    p.run(DAYS[0], last, fetch_holidays=False)
+    u = p.store.read_quality(last)["units"]["broker_top/ALL"]
+    assert u["status"] == "blocked" and "quotes/TWSE" in u["detail"], u
+    assert not u.get("exempt")
+    p2 = make(tmp_path, mk)                                 # 行情修好（例如規則修正或人工豁免）
+    p2.run(last, last, fetch_holidays=False)
+    assert status(p2, last)["broker_top/ALL"] == "published"
+    assert set(p2.store.read_curated("broker_top", "ALL", last)["code"]) == set(CODES)
+    assert not any("broker_top" in i for i in p2.overdue())
+
+
+def test_wrong_exemptions_are_rechecked(tmp_path):
+    """修正前留下的錯誤豁免（有成交卻記為「當日無成交」）要依目前行情重新確認，重新抓取。"""
+    mk, last, d = Market(DAYS), DAYS[-1], DAYS[-2]   # d 已超過 SLA 30 小時
+    p = make(tmp_path, mk)
+    p.run(DAYS[0], last, fetch_holidays=False)
+    rep = p.store.read_quality(d)
+    rep["units"]["broker_top/ALL"] = {"status": "published", "detail": "完成 0，豁免 3，待處理 []",
+                                      "exempt": {c: "當日無成交" for c in CODES}}
+    p.store.write_quality(d, rep)
+    for f in (tmp_path / "curated").rglob(f"{d}.parquet"):
+        if "broker_top" in f.parts:
+            f.unlink()
+    assert any("broker_top" in i for i in p.overdue())      # SLA 抓得到這個狀態
+    p2 = make(tmp_path, mk)
+    p2.run(d, last, fetch_holidays=False)
+    assert set(p2.store.read_curated("broker_top", "ALL", d)["code"]) == set(CODES)
+    assert not p2.store.read_quality(d)["units"]["broker_top/ALL"].get("exempt")
+    assert not any("broker_top" in i for i in p2.overdue())
+
+
 def test_one_stale_page_is_still_quarantined(tmp_path):
     """只有一檔拿到舊頁面、下一檔是當天：那是資料錯誤（隔離），其他照常抓完。"""
     mk, last = Market(DAYS), DAYS[-1]
