@@ -70,6 +70,11 @@ async function showRank() {
   rows.sort((a, b) => (desc ? b[F[who]] - a[F[who]] : a[F[who]] - b[F[who]]) || (a[F.code] < b[F.code] ? -1 : 1));
   rows = rows.slice(0, 100);
   $("#r-range").textContent = `${d.start} ～ ${d.end}，${d.trading_days} 個交易日。買賣超單位：張。外資持股變化單位：百分點（官方持股統計）。`;
+  // 缺的日子沒有算進累計：明講缺哪幾天，不能讓人以為數字完整
+  const miss = Object.entries(d.missing || {}).filter(([m]) => !mkt || m === mkt);
+  $("#r-missing").hidden = !miss.length;
+  $("#r-missing").textContent = miss.length ? "注意：累計值不完整，以下交易日的三大法人尚未通過驗證，沒有算進去。" +
+    miss.map(([m, v]) => `${m === "TWSE" ? "上市" : "上櫃"} ${v.length} 天（${v.slice(0, 5).join("、")}${v.length > 5 ? "…" : ""}）`).join("；") : "";
   const head = [{ t: "#" }, { t: "股票" }, { t: "市場" }, { t: "外資", n: 1 }, { t: "投信", n: 1 }, { t: "自營商", n: 1 },
     { t: "合計", n: 1 }, { t: "收盤", n: 1 }, { t: "區間漲跌%", n: 1 }, { t: "外資持股%", n: 1 }, { t: "外資持股變化", n: 1 }];
   table($("#r-table"), head, rows.map((r, i) => ({

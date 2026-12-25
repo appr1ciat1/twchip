@@ -73,7 +73,7 @@ twchip probe [--date D] [--codes 2330,6488]   每個來源抓一次，印出解�
 twchip run [--lookback 10]                    處理近期尚未完成的交易日
 twchip backfill START END [--datasets ...]    依日期順序回補
 twchip status [--days 30]                     每日各單位狀態
-twchip sla                                    逾時或需人工確認 → 非零結束
+twchip sla [--lookback N]                     逾時或需人工確認 → 非零結束（預設查全部歷史）
 twchip audit [--n 10] [--days 90]             隨機重抓過去資料逐列比對
 twchip legacy-import ARCHIVE / legacy-compare 舊資料匯入與比對
 twchip hf-pull / hf-push --since EPOCH        Hugging Face 同步

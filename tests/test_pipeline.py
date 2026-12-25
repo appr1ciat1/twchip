@@ -64,7 +64,7 @@ def _copy_of(ds, m, other, served=None):
 
 def test_faults_are_quarantined(tmp_path):
     mk = Market(DAYS)
-    d5, d6, d7, d8, d9, d10 = DAYS[5:11]
+    d4, d5, d6, d7, d8, d9, d10 = DAYS[4:11]
 
     def dealer_zero(mk):  # 6/15 前的欄位錯抓：自營商全 0，但官方合計仍是真值
         p = mk.parsed("inst_flows", "TWSE", d6)
@@ -88,7 +88,7 @@ def test_faults_are_quarantined(tmp_path):
         ("inst_flows", "TWSE", d5): _copy_of("inst_flows", "TWSE", DAYS[1], served=d5),   # 標籤正確但內容是他日
         ("inst_flows", "TWSE", d6): dealer_zero,
         ("foreign_holdings", "TPEX", d7): ratio_zero,
-        ("foreign_holdings", "TWSE", d8): _copy_of("foreign_holdings", "TWSE", DAYS[7], served=d8),  # 前日快照
+        ("foreign_holdings", "TWSE", d4): _copy_of("foreign_holdings", "TWSE", DAYS[3], served=d4),  # 前日快照
         ("inst_flows", "TPEX", d9): paging,
         ("quotes", "TPEX", d10): _copy_of("quotes", "TPEX", d10, served=DAYS[9]),          # 官方自稱他日
     }
@@ -118,7 +118,9 @@ def test_faults_are_quarantined(tmp_path):
     st, ids = failed(d5, "inst_flows/TWSE"); assert st == "quarantined" and "F4" in ids, ids
     st, ids = failed(d6, "inst_flows/TWSE"); assert st == "quarantined" and "F3" in ids, ids
     st, ids = failed(d7, "foreign_holdings/TPEX"); assert st == "quarantined" and "H1" in ids, ids
-    st, ids = failed(d8, "foreign_holdings/TWSE"); assert st == "quarantined" and "G5" in ids, ids
+    st, ids = failed(d4, "foreign_holdings/TWSE"); assert st == "quarantined" and "G5" in ids, ids
+    # d5、d6 的三大法人都被隔離：之後的外資持股無從確認日期有沒有錯位，不能略過檢查就發布
+    st, ids = failed(d8, "foreign_holdings/TWSE"); assert st == "quarantined" and ids == {"H3"}, ids
     st, ids = failed(d9, "inst_flows/TPEX"); assert st == "quarantined" and "G7" in ids, ids
     st, ids = failed(d10, "quotes/TPEX"); assert st == "quarantined" and "G1" in ids, ids
     # 隔離的單位不得出現在 curated；相依它的單位被擋住

@@ -88,6 +88,11 @@ class Store:
         root = self.cfg.curated_dir / dataset / market
         return sorted(date.fromisoformat(p.stem) for p in root.glob("*/*.parquet")) if root.exists() else []
 
+    def last_curated_date(self, dataset: str, market: str, before: date, within_days: int) -> Optional[date]:
+        """before 之前、within_days 個日曆日內，最近一次已發布的日期。"""
+        ds = [x for x in self.curated_dates(dataset, market) if x < before and (before - x).days <= within_days]
+        return ds[-1] if ds else None
+
     def recent_counts(self, dataset: str, market: str, before: date, n: int = 20) -> list[int]:
         import pyarrow.parquet as pq
         ds = [x for x in self.curated_dates(dataset, market) if x < before][-n:]

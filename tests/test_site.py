@@ -23,7 +23,7 @@ def site(tmp_path_factory):
     # 隔日 01:00：上櫃外資持股已過定稿等待時間（config.settle_hours）
     p = make(root, mk, bad, now=lambda: datetime.combine(DAYS[-1], datetime.min.time(), tzinfo=TPE) + timedelta(hours=25))
     p.run(DAYS[0], DAYS[-1], fetch_holidays=False)
-    p.run(DAYS[10], DAYS[10], fetch_holidays=False, force=True)  # 換成正確資料再跑一次 → 發布
+    p.run(DAYS[10], DAYS[10], fetch_holidays=False, force=True)  # 來源沒修好，重跑仍然隔離
     out = root / "site"
     stats = build(p.cfg, out)
     return out, mk, stats
@@ -64,7 +64,9 @@ def test_json_values(site):
     assert (out / "robots.txt").read_text() == "User-agent: *\nDisallow: /\n"
     assert not (out / ".nojekyll").exists()
     h = load(out, "health.json")
-    assert any(f[2] == "F4" for f in h["fails"]) is False or True  # 已重跑發布，失敗紀錄被新結果覆蓋
+    # 那天的上市法人一直是壞的：健康頁要列出，20 日排行要標示少算了這一天，5 日視窗不受影響
+    assert any(f[0] == str(DAYS[10]) and f[2] == "F4" for f in h["fails"])
+    assert load(out, "rank_20.json")["missing"] == {"TWSE": [str(DAYS[10])]} and r["missing"] == {}
     assert h["days"][0]["date"] == str(DAYS[-1])
 
 
@@ -91,6 +93,13 @@ def test_browser(site):
             page.wait_for_selector("#r-table tbody tr td")
             assert page.locator("#r-table tbody tr").count() >= 50
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+            assert page.locator("#r-missing").is_hidden()
+            page.select_option("#r-win", "20")
+            page.wait_for_selector("#r-missing:not([hidden])")
+            assert "上市 1 天" in page.text_content("#r-missing") and str(DAYS[10]) in page.text_content("#r-missing")
+            page.select_option("#r-mkt", "TPEX")                          # 只看上櫃：沒有缺，不提示
+            page.wait_for_selector("#r-missing", state="hidden")
+            page.select_option("#r-win", "5")
             page.select_option("#r-who", "foreign_ratio_chg")
             page.select_option("#r-mkt", "TPEX")
             page.wait_for_function("document.querySelector('#r-table tbody tr td:nth-child(3)').textContent === 'TPEX'")

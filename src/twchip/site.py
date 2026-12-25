@@ -100,6 +100,16 @@ def _views(con, cur: Path) -> set[str]:
     return have
 
 
+def _trading_days(cfg: Config, quote_days: list) -> set:
+    """應有資料的交易日：有行情的日子，加上日曆記為交易日或矛盾的日子（行情本身被隔離時，前者看不到）。"""
+    days = {pd.Timestamp(d).date() for d in quote_days}
+    p = cfg.meta_dir / "calendar.parquet"
+    if p.exists():
+        c = pd.read_parquet(p, columns=["date", "status"])
+        days |= {pd.Timestamp(d).date() for d in c.loc[c["status"].isin(["trading", "conflict"]), "date"]}
+    return days
+
+
 def build(cfg: Config, out: Path, include_broker: bool = True) -> dict:
     out = Path(out)
     cur = cfg.curated_dir
@@ -131,6 +141,11 @@ def build(cfg: Config, out: Path, include_broker: bool = True) -> dict:
     _dump({"fields": ["code", "name", "market"], "rows": stocks.values.tolist()}, out / "data" / "stocks.json")
 
     # ---------- 排行
+    # 各市場缺三大法人的交易日。累計值會少算這些天，必須標示，否則使用者看不出數字不完整。
+    expected = _trading_days(cfg, days)
+    flow_by_mkt = {m: {pd.Timestamp(d).date() for (d,) in con.sql(
+        f"select distinct date from inst_flows where market = '{m}'").fetchall()} for m in ("TWSE", "TPEX")} \
+        if flow_days else {}
     windows = [w for w in WINDOWS if w <= len(flow_days)]
     for w in windows:
         win = flow_days[-w:]
@@ -164,7 +179,10 @@ def build(cfg: Config, out: Path, include_broker: bool = True) -> dict:
         rows = [[r.code, r.name, r.market, _num(r.foreign_lots), _num(r.trust_lots), _num(r.dealer_lots),
                  _num(r.total_lots), _num(r.close, 2), _num(r.chg_pct, 2), _num(r.foreign_ratio, 2),
                  _num(r.foreign_ratio_chg, 2)] for r in df.itertuples()]
+        a, b = pd.Timestamp(d0).date(), pd.Timestamp(d1).date()
+        missing = {m: [str(x) for x in sorted(expected - got) if a <= x <= b] for m, got in flow_by_mkt.items()}
         _dump({"window": w, "start": d0, "end": d1, "trading_days": len(win), "unit": "張",
+               "missing": {m: v for m, v in missing.items() if v},
                "fields": ["code", "name", "market", "foreign", "trust", "dealer", "total", "close",
                           "chg_pct", "foreign_ratio", "foreign_ratio_chg"], "rows": rows},
               out / "data" / f"rank_{w}.json")

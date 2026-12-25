@@ -24,7 +24,19 @@ def _ex(df: pd.DataFrame, mask, cols) -> list:
     return df.loc[mask, cols].head(5).astype(str).to_dict("records")
 
 
-# ---------------------------------------------------------------- 通用 G1~G5, G7
+# G8：關鍵數值欄的 NULL 比例上限。恆等式檢查都會跳過 NULL，整欄解析失敗時「違反 0 筆」也會通過，
+# 所以要先確認真的有數字。實測（2026-12-16~23，6 個交易日）：股數、金額、法人、持股欄都是 0%；
+# 開高低收因當日無成交而空白，上市最高 2.1%、上櫃 4.5%。
+NULL_TOL = {
+    "quotes": {"volume_shares": 0.05, "value_twd": 0.05, "open": 0.20, "high": 0.20, "low": 0.20, "close": 0.20},
+    "inst_flows": {c: 0.05 for c in [f"{g}_{k}" for g in ("fx", "fd", "trust", "ds", "dh")
+                                     for k in ("buy", "sell", "net")] + ["dealer_net", "total_net"]},
+    "foreign_holdings": {"issued_shares": 0.05, "foreign_shares": 0.05, "foreign_ratio": 0.05},
+    "block_trades": {"price": 0.0, "volume_shares": 0.0, "value_twd": 0.0},
+}
+
+
+# ---------------------------------------------------------------- 通用 G1~G5, G7, G8
 
 def generic(p: Parsed, d: date, dataset: str, recent_counts: list[int],
             prev_df: Optional[pd.DataFrame]) -> list[CheckResult]:
@@ -60,6 +72,12 @@ def generic(p: Parsed, d: date, dataset: str, recent_counts: list[int],
         frac = len(a & b) / len(a) if a else 0.0
         out.append((ok if frac <= 0.5 else bad)("G5", "與前一交易日不同", "B",
                    f"{frac:.1%} 的非零列與前一交易日完全相同"))
+    tol = {c: t for c, t in NULL_TOL.get(dataset, {}).items() if c in df.columns}
+    if tol and len(df):
+        over = {c: float(df[c].isna().mean()) for c, t in tol.items() if df[c].isna().mean() > t}
+        n_null = int(df[list(over)].isna().any(axis=1).sum()) if over else 0
+        out.append((ok if not over else bad)("G8", "關鍵數值欄不是空的", "B",
+                   "、".join(f"{c} {r:.1%} 為 NULL" for c, r in over.items()) or "NULL 比例正常", n_null))
     rt = p.extras.get("reported_total")
     if rt not in (None, ""):
         try:
@@ -87,7 +105,8 @@ def quotes(df: pd.DataFrame, prev: Optional[pd.DataFrame]) -> list[CheckResult]:
         j = df.merge(prev[["code", "close"]].rename(columns={"close": "pclose"}), on="code")
         j = j[j["change"].notna() & j["pclose"].notna() & j["close"].notna() & ~j["ex_right"].fillna(False)]
         m2 = (j["close"] - j["change"] - j["pclose"]).abs() > 0.011
-        out.append((ok if m2.mean() < 0.01 else bad)("Q2", "收盤 − 漲跌 = 前日收盤", "W",
+        # 沒有可比的股票（例如收盤價全空）時 mean() 是 NA，不能直接當條件；空值由 G8 判定
+        out.append((ok if len(j) == 0 or m2.mean() < 0.01 else bad)("Q2", "收盤 − 漲跌 = 前日收盤", "W",
                    f"{int(m2.sum())}/{len(j)} 檔不符（除權息已排除）", int(m2.sum()),
                    _ex(j, m2, ["code", "close", "change", "pclose"])))
         j3 = j[j["pclose"] > 0]
@@ -163,8 +182,18 @@ def inst_flows(df: pd.DataFrame, quotes_df: Optional[pd.DataFrame], f4_tol: floa
 
 # ---------------------------------------------------------------- foreign_holdings
 
+H3_MIN = 0.80
+# 缺一個交易日、那天的買賣超也沒有時，只能拿兩天的持股變化對當日買賣超，正常值本來就較低。
+# 實測（2026-12-16~23，兩市場共 8 筆）：正確資料 0.756~0.808，貼成當日的前一日舊快照 0.498~0.608。
+# 取兩者中間。樣本很少，累積更多資料後要重新校正。
+H3_MIN_ONE_DAY_GAP = 0.68
+
+
 def foreign_holdings(df: pd.DataFrame, prev: Optional[pd.DataFrame], flows_d: Optional[pd.DataFrame],
-                     flows_prev: Optional[pd.DataFrame]) -> list[CheckResult]:
+                     flows_prev: Optional[pd.DataFrame], h3_min: float = H3_MIN,
+                     unverifiable: str = "") -> list[CheckResult]:
+    """prev：最近一次已發布的持股（通常是前一交易日）；flows_d：prev 之後到當日的外資買賣超（通常只有當日）。
+    unverifiable：有歷史卻無法做日期錯位檢查的原因。此時 H3 視為未通過，不能當成略過而發布。"""
     out = []
     v = df[df["issued_shares"].fillna(0) > 0]
     calc = v["foreign_shares"].astype(float) / v["issued_shares"].astype(float) * 100
@@ -180,8 +209,12 @@ def foreign_holdings(df: pd.DataFrame, prev: Optional[pd.DataFrame], flows_d: Op
     out.append((ok if not m2b.any() else bad)("H2b", "持股比率 ≤ 法令上限", "W", f"{int(m2b.sum())} 檔超過",
                int(m2b.sum()), _ex(v, m2b, ["code", "foreign_ratio", "limit_ratio"])))
 
+    h3 = f"Δ持股與外資買賣超同號率 ≥ {h3_min:.2f}"
+    if unverifiable:
+        out.append(bad("H3", h3, "B", f"無法檢查日期錯位：{unverifiable}"))
+        return out
     if prev is None or prev.empty or flows_d is None or flows_d.empty:
-        out.append(skip("H3", "Δ持股與當日外資買賣超同號率 ≥ 0.80", "B", "缺前一交易日持股或當日買賣超"))
+        out.append(skip("H3", h3, "B", "缺前一交易日持股或當日買賣超"))
         return out
     j = df[["code", "foreign_shares"]].merge(prev[["code", "foreign_shares"]], on="code", suffixes=("", "_p"))
     j["delta"] = j["foreign_shares"] - j["foreign_shares_p"]
@@ -197,9 +230,9 @@ def foreign_holdings(df: pd.DataFrame, prev: Optional[pd.DataFrame], flows_d: Op
 
     a_d, n_d = agree(flows_d)
     if n_d < 50:
-        out.append(skip("H3", "Δ持股與當日外資買賣超同號率 ≥ 0.80", "B", f"樣本不足（{n_d}）"))
+        out.append(skip("H3", h3, "B", f"樣本不足（{n_d}）"))
     else:
-        out.append((ok if a_d >= 0.80 else bad)("H3", "Δ持股與當日外資買賣超同號率 ≥ 0.80", "B",
+        out.append((ok if a_d >= h3_min else bad)("H3", h3, "B",
                    f"同號率 {a_d:.3f}（{n_d} 檔）"))
     a_p, n_p = agree(flows_prev)
     if n_p >= 50 and n_d >= 50:

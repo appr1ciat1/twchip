@@ -209,7 +209,8 @@ def cmd_hf_push(cfg: Config, args) -> int:
 
 
 def cmd_audit(cfg: Config, args) -> int:
-    """隨機抽過去已發布的 (單位, 日期) 重新向官方／富邦抓取，逐列比對。有差異就非零結束。"""
+    """隨機抽過去已發布的 (單位, 日期) 重新向官方／富邦抓取，逐列比對。有差異就非零結束。
+    沒有東西可比（抽不到樣本、重抓不到資料）不是「沒有差異」，一樣非零結束。"""
     import random
     from .http import Fetcher
     from .pipeline import default_sources
@@ -223,6 +224,9 @@ def cmd_audit(cfg: Config, args) -> int:
             if end - timedelta(days=args.days) <= d < end - timedelta(days=1)]
     pool += [("broker_top", "ALL", d) for d in s.curated_dates("broker_top", "ALL")
              if end - timedelta(days=args.days) <= d < end - timedelta(days=1)]
+    if not pool:
+        print("⚠ 沒有可稽核的已發布資料：沒有比對任何東西")
+        return 1
     random.seed(args.seed)
     picks = random.sample(pool, min(args.n, len(pool)))
     diffs = 0
@@ -233,10 +237,16 @@ def cmd_audit(cfg: Config, args) -> int:
             new, cur = broker_fn(code, d).df, cur[cur["code"] == code]
         else:
             new = units[(ds, m)](d).df
+        if new.empty or cur.empty:
+            n_diff = len(cur) + len(new)      # 兩邊都空（當日無鉅額交易）才算相同
+            diffs += n_diff
+            why = "重抓得到空資料（來源撤下、被擋或改版）" if len(cur) else "原本是空的，現在有資料"
+            print(f"{'DIFF' if n_diff else 'OK  '} {ds}/{m} {d}：{n_diff} 列不同" + (f"，{why}" if n_diff else ""))
+            continue
         keys = [k for k in KEYS[ds] if k in new.columns and k in cur.columns]
         vals = [c for c in cur.columns if c in new.columns and c not in keys and c != "name"]
         a = cur[keys + vals].astype(str).set_index(keys).sort_index()
-        b = new[keys + vals].astype(str).set_index(keys).sort_index() if not new.empty else a.iloc[0:0]
+        b = new[keys + vals].astype(str).set_index(keys).sort_index()
         n_diff = len(a.index.symmetric_difference(b.index))
         common = a.index.intersection(b.index)
         n_diff += int((a.loc[common] != b.loc[common]).any(axis=1).sum())
@@ -296,7 +306,8 @@ def main(argv=None) -> int:
     a = sub.add_parser("backfill"); a.add_argument("start"); a.add_argument("end")
     a.add_argument("--datasets", nargs="*"); a.add_argument("--force", action="store_true")
     a = sub.add_parser("status"); a.add_argument("--days", type=int, default=30)
-    a = sub.add_parser("sla"); a.add_argument("--lookback", type=int, default=10)
+    a = sub.add_parser("sla")
+    a.add_argument("--lookback", type=int, default=None, help="只查最近幾個日曆日（預設：查全部歷史）")
     a = sub.add_parser("legacy-import"); a.add_argument("archive")
     sub.add_parser("legacy-compare")
     a = sub.add_parser("hf-pull"); a.add_argument("--years", nargs="*", type=int); a.add_argument("--raw", action="store_true")
