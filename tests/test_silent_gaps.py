@@ -180,6 +180,95 @@ def test_audit_fails_when_nothing_was_compared(tmp_path, monkeypatch, capsys):
     assert audit(p, monkeypatch, none) == 0                               # 兩邊都是「當日無鉅額」
 
 
+def test_audit_ignores_null_vs_null_but_not_null_vs_value(tmp_path, monkeypatch, capsys):
+    """當日無成交的股票沒有開高低收：空對空不是差異（曾讓每週稽核連續 7 週誤報）；空對有值仍是差異。"""
+    px = ["open", "high", "low", "close", "change"]
+
+    def untraded(mk):
+        p = mk.parsed("quotes", "TWSE", D)
+        p.df.loc[p.df.index[-4:], px] = float("nan")
+        return p
+    p = run(tmp_path, {("quotes", "TWSE", D): untraded})
+    for f in (p.cfg.curated_dir / "broker_top").rglob("*.parquet"):
+        f.unlink()
+    monkeypatch.setattr(cli, "timedelta", lambda days: timedelta(days=0 if days == 1 else days))   # 讓 D 也進抽樣
+    src = p.units[("quotes", "TWSE")]
+    assert audit(p, monkeypatch, {("quotes", "TWSE"): src}) == 0, capsys.readouterr().out
+    assert f"OK   quotes/TWSE {D}" in capsys.readouterr().out
+
+    def now_traded(d):
+        return MK.parsed("quotes", "TWSE", d)                 # 4 檔原本是空的，現在有值
+    assert audit(p, monkeypatch, {("quotes", "TWSE"): now_traded}) == 1
+    out = capsys.readouterr().out
+    assert f"DIFF quotes/TWSE {D}：4 列不同" in out and "close" in out and "volume_shares" not in out
+
+    def fewer(d):
+        q = MK.parsed("quotes", "TWSE", d) if d != D else untraded(MK)
+        q.df = q.df.iloc[2:]
+        return q
+    assert audit(p, monkeypatch, {("quotes", "TWSE"): fewer}) == 1
+    assert "存檔 60 列、現在 58 列" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- 強制重抓
+def _bad_total(mk):
+    p = mk.parsed("inst_flows", "TWSE", D)
+    p.df["total_net"] += 1
+    return p
+
+
+def test_failed_refetch_alerts_until_fixed_or_accepted(tmp_path):
+    U = "inst_flows/TWSE"
+    p = run(tmp_path)
+    before = p.store.read_curated("inst_flows", "TWSE", D)
+
+    def go(faults=None, force=False, waivers=None):
+        q = make(tmp_path, MK, faults, now=at(D, 26))
+        if waivers:
+            q.cfg.waivers_path = tmp_path / "w.json"
+            q.cfg.waivers_path.write_text(json.dumps(waivers), encoding="utf-8")
+        q.run(D, D, fetch_holidays=False, force=force)
+        return q, [i for i in q.overdue() if U in i]
+
+    q, hit = go({("inst_flows", "TWSE", D): _bad_total}, force=True)
+    assert len(hit) == 1 and "正式區仍是舊資料" in hit[0], hit          # 未滿 30 小時也要告警
+    pd.testing.assert_frame_equal(q.store.read_curated("inst_flows", "TWSE", D), before)
+    q, hit = go()                                                       # 每小時的一般排程不可把記號洗掉
+    u = unit(q, U)
+    assert len(hit) == 1 and u["status"] == "quarantined" and "F3" in failed(u)
+    w = {"date": str(D), "unit": U, "check": "KEEP", "max_n_bad": 0, "reason": "測試"}
+    assert go(waivers=[{**w, "detail": u["kept_old"]}])[1] == []         # 人工確認沿用舊資料
+    assert len(go(waivers=[{**w, "detail": "別的原因"}])[1]) == 1
+    q, hit = go(force=True)                                             # 重抓成功 → 解除
+    assert hit == [] and unit(q, U)["status"] == "published"
+
+
+@pytest.mark.parametrize("bad", [["1101"], ["1101", "1102", "6101"]])
+def test_failed_broker_refetch_keeps_old_rows_and_alerts(tmp_path, bad):
+    p = run(tmp_path)
+    codes = p.cfg.broker_codes
+    before = p.store.read_curated("broker_top", "ALL", D)
+    assert set(before["code"]) == set(codes)
+
+    def broken(code):
+        def f(mk):
+            x = mk.broker(code, D)
+            x.df = x.df[x.df["side"] == "buy"]
+            return x
+        return f
+
+    def go(faults=None, force=False):
+        q = make(tmp_path, MK, now=at(D, 26), broker_faults=faults)
+        q.run(D, D, fetch_holidays=False, force=force)
+        return q, [i for i in q.overdue() if "broker_top" in i]
+    for force in (True, False):        # 第二輪是一般排程：不可把記號洗掉
+        q, hit = go({(c, D): broken(c) for c in bad} if force else None, force)
+        assert len(hit) == 1 and all(c in hit[0] for c in bad), hit
+        pd.testing.assert_frame_equal(q.store.read_curated("broker_top", "ALL", D), before)
+        assert set(q.store.read_curated("broker_top_summary", "ALL", D)["code"]) == set(codes)
+    assert go(force=True)[1] == []
+
+
 # ---------------------------------------------------------------- 網站
 def test_rank_lists_missing_days(tmp_path):
     p = run(tmp_path)
