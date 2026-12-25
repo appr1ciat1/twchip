@@ -215,7 +215,7 @@ def cmd_audit(cfg: Config, args) -> int:
     from .http import Fetcher
     from .pipeline import default_sources
     from .rawstore import RawStore
-    from .schemas import KEYS
+    from .schemas import KEYS, conform
     from .store import Store
     s = Store(cfg)
     units, broker_fn = default_sources(Fetcher(RawStore(cfg.data_dir), cfg.min_interval))
@@ -243,15 +243,19 @@ def cmd_audit(cfg: Config, args) -> int:
             why = "重抓得到空資料（來源撤下、被擋或改版）" if len(cur) else "原本是空的，現在有資料"
             print(f"{'DIFF' if n_diff else 'OK  '} {ds}/{m} {d}：{n_diff} 列不同" + (f"，{why}" if n_diff else ""))
             continue
-        keys = [k for k in KEYS[ds] if k in new.columns and k in cur.columns]
-        vals = [c for c in cur.columns if c in new.columns and c not in keys and c != "name"]
-        a = cur[keys + vals].astype(str).set_index(keys).sort_index()
-        b = new[keys + vals].astype(str).set_index(keys).sort_index()
-        n_diff = len(a.index.symmetric_difference(b.index))
+        new = conform(new, ds)       # 與存檔相同的欄位與型別再比
+        keys, vals = KEYS[ds], [c for c in cur.columns if c not in KEYS[ds] and c != "name"]
+        a, b = (x.astype({k: str for k in keys}).set_index(keys)[vals].sort_index() for x in (cur, new))
         common = a.index.intersection(b.index)
-        n_diff += int((a.loc[common] != b.loc[common]).any(axis=1).sum())
+        x, y = a.loc[common], b.loc[common]
+        # 兩邊都是空值（當日無成交的股票）算相同；一邊有值、一邊沒有才算不同
+        ne = (x.astype(str) != y.astype(str)) & ~(x.isna() & y.isna())
+        n_diff = len(a.index.symmetric_difference(b.index)) + int(ne.any(axis=1).sum())
         diffs += n_diff
-        print(f"{'OK  ' if n_diff == 0 else 'DIFF'} {ds}/{m} {d}{' ' + code if ds == 'broker_top' else ''}：{n_diff} 列不同")
+        # 只印列數與欄位名稱，不印數值：足以分辨「少了幾筆」和「同一筆被更正」
+        why = (f"（存檔 {len(a)} 列、現在 {len(b)} 列；數值不同的欄位："
+               f"{'、'.join(c for c in vals if ne[c].any()) or '無'}）") if n_diff else ""
+        print(f"{'OK  ' if n_diff == 0 else 'DIFF'} {ds}/{m} {d}{' ' + code if ds == 'broker_top' else ''}：{n_diff} 列不同{why}")
     return 1 if diffs else 0
 
 

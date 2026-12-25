@@ -322,6 +322,13 @@ def cases(b: Bench) -> None:
     r.p.now = at(D, 24 * 12)
     b.add("SLA-age", "12 天後仍未完成：應繼續告警", True, any(f"{D} quotes" in i for i in r.p.overdue()))
 
+    r = b.run()
+    for name, fault, force in (("FORCE", setcol("total_net", lambda x: x["total_net"] + 1), True), ("FORCE-next", None, False)):
+        p = make(r.root, {IF: fault} if fault else None)
+        p.run(D, D, fetch_holidays=False, force=force)
+        b.add(name, "強制重抓未過、舊資料仍在：應告警" + ("" if force else "（下一次排程後仍在）"), True,
+              any(IF in i for i in p.overdue()))
+
     # ---- 儲存、稽核、網站、保護
     s = RawStore(b.tmp / "raw")
     x, y = s.put("t", D, "k", b"a", "json"), s.put("t", D, "k", b"b", "json")
@@ -354,6 +361,15 @@ def cases(b: Bench) -> None:
         p.df.loc[p.df.index[0], "close"] += 1
         return p
     b.add("AUD-diff", "稽核：來源事後改寫 → 1", 1, audit({"quotes"}, rewrite))
+
+    def untraded(p):
+        p.df.loc[p.df.index[-4:], ["open", "high", "low", "close", "change"]] = float("nan")
+        return p
+    for x in DAYS[:-1]:
+        pub.write_curated("quotes", "TWSE", x, untraded(MK.parsed("quotes", "TWSE", x)).df)
+    b.add("AUD-null", "稽核：無成交股票空值對空值 → 0", 0,
+          audit({"quotes"}, lambda p: untraded(p) if p.market == "TWSE" else p))
+    b.add("AUD-null2", "稽核：原本空值、現在有值 → 1", 1, audit({"quotes"}))
     pub.write_curated("block_trades", "TWSE", DAYS[4], pd.DataFrame(columns=["date", "market", "code", "seq"]))
     b.add("AUD-block", "稽核：抽到當日無鉅額的空檔 → 0", 0,
           audit({"block_trades"}, lambda p: Parsed("block_trades", "TWSE", pd.DataFrame(), None, no_data=True)

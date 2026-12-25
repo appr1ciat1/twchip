@@ -146,7 +146,7 @@ class Pipeline:
         # 1) 行情：決定這天是不是交易日，也是所有跨表檢查的基準
         for m in MARKETS:
             o = self._unit(d, "quotes", m, force)
-            self._record(units, f"quotes/{m}", o)
+            self._record(d, units, f"quotes/{m}", o)
         tw = self._has(d, "quotes", "TWSE", units)
         tp = self._has(d, "quotes", "TPEX", units)
         self.cal.observe(d, tw, tp)
@@ -161,10 +161,10 @@ class Pipeline:
         for ds in ("inst_flows", "foreign_holdings"):
             if ds in datasets:
                 for m in MARKETS:
-                    self._record(units, f"{ds}/{m}", self._unit(d, ds, m, force))
+                    self._record(d, units, f"{ds}/{m}", self._unit(d, ds, m, force))
         # 鉅額交易只有上市；T5 需要它，所以排在券商分點之前
         if "block_trades" in datasets and ("block_trades", "TWSE") in self.units:
-            self._record(units, "block_trades/TWSE", self._unit(d, "block_trades", "TWSE", force))
+            self._record(d, units, "block_trades/TWSE", self._unit(d, "block_trades", "TWSE", force))
         if "broker_top" in datasets:
             units["broker_top/ALL"] = self._broker(d, force)
         self.store.write_quality(d, rep)
@@ -230,16 +230,20 @@ class Pipeline:
             (f"，且 {'、'.join(miss[:5])} 沒有三大法人" if miss else "")
         return fl, {"unverifiable": why}
 
-    def _record(self, units: dict, key: str, o: UnitOutcome) -> None:
+    def _record(self, d: date, units: dict, key: str, o: UnitOutcome) -> None:
         """寫入品質報告。重跑時遇到已發布的單位（cached），保留當初發布時的檢查明細，只加註最後確認時間；
         否則稽核時會看不到「當初為什麼准許發布」。"""
         old = units.get(key) or {}
-        if o.status == "cached" and old.get("status") == "published":
+        if o.status == "cached" and (old.get("status") == "published" or old.get("kept_old")):
             old["last_seen_cached"] = self.now().isoformat()
             return
         if o.status == "published":
             self.n_published += 1
-        units[key] = o.__dict__
+        units[key] = dict(o.__dict__)
+        ds, m = key.split("/")
+        if o.status not in ("published", "cached") and self.store.has_curated(ds, m, d):
+            # 只有強制重抓會走到這裡：新資料沒通過，正式區仍是舊資料。留下記號，由 overdue 告警。
+            units[key]["kept_old"] = f"{o.status}：{o.detail}"
 
     def _waivers(self) -> list[dict]:
         if not hasattr(self, "_waiver_cache"):
@@ -247,6 +251,11 @@ class Pipeline:
             p = self.cfg.waivers_path
             self._waiver_cache = json.loads(p.read_text(encoding="utf-8")) if p.exists() else []
         return self._waiver_cache
+
+    def _accepted_old(self, d: date, unit: str, why: str) -> bool:
+        """人工確認沿用舊資料：check 為 KEEP，detail 與 kept_old 完全相同才有效。"""
+        return any(w.get("check") == "KEEP" and w["date"] == d.isoformat() and w["unit"] == unit
+                   and w.get("detail") == why for w in self._waivers())
 
     def _apply_waivers(self, d: date, unit: str, res: list[CheckResult]) -> list[CheckResult]:
         """人工豁免：只對清單中指定的 (日期, 單位, 檢查)，且違反筆數不超過記錄值時，把阻擋改成警告。
@@ -317,6 +326,21 @@ class Pipeline:
         return UnitOutcome("published", "", len(p.df), str(p.served_date), checks, raw)
 
     def _broker(self, d: date, force: bool) -> dict:
+        """分點逐檔處理。強制重抓沒通過、仍沿用舊資料的股票記在 kept_old，直到重抓成功為止。"""
+        rep = (self.store.read_quality(d).get("units") or {}).get("broker_top/ALL", {})
+        kept = {c for c in rep.get("kept_old", "").split("、") if c}
+        if force:
+            old = self.store.read_curated("broker_top", "ALL", d)
+            kept |= set(old["code"]) & set(self.cfg.broker_codes) if old is not None else set()
+        refreshed: set[str] = set()
+        u = self._broker_day(d, force, refreshed)
+        kept -= refreshed
+        if kept:
+            u["kept_old"] = "、".join(sorted(kept))
+        return u
+
+    def _broker_day(self, d: date, force: bool, refreshed: set) -> dict:
+        """refreshed：回填本次重新抓取且通過檢查的股票代號。"""
         prev_rep = (self.store.read_quality(d).get("units") or {}).get("broker_top/ALL", {})
         exempt = set(prev_rep.get("exempt", {}))
         cur = None if force else self.store.read_curated("broker_top", "ALL", d)
@@ -382,6 +406,10 @@ class Pipeline:
                 sums.append(summ)
         if rows:
             self.n_published += len(rows)
+            refreshed |= {c for c, v in per.items() if v["status"] == "published"}
+            if force:   # 沒重抓成功的股票保留舊資料，不因整檔覆寫而消失
+                cur, cur_sum = (x if x is None else x[~x["code"].isin(refreshed)] for x in
+                                (self.store.read_curated(k, "ALL", d) for k in ("broker_top", "broker_top_summary")))
             new = pd.concat(([cur] if cur is not None else []) + rows, ignore_index=True)
             self.store.write_curated("broker_top", "ALL", d, new)
             ns = pd.DataFrame(sums)
@@ -501,15 +529,21 @@ class Pipeline:
                 if d.isoformat() not in SEED_UNSCHEDULED:
                     issues.append(f"{d} 推定為臨時休市（上市上櫃皆無行情），請人工確認後加入 calendar.SEED_UNSCHEDULED")
                 continue
+            units = self.store.read_quality(d).get("units", {})
+            for u, v in units.items():
+                if v.get("kept_old") and not self._accepted_old(d, u, v["kept_old"]):
+                    issues.append(f"{d} {u} 強制重抓未通過，正式區仍是舊資料（{v['kept_old']}）；"
+                                  f"請查明後再次強制重抓，或在 waivers.json 以 KEEP 確認沿用舊資料")
             age_h = (now - datetime.combine(d, datetime.min.time(), tzinfo=TPE)).total_seconds() / 3600
             if age_h < self.cfg.sla_hours:
                 continue
-            units = self.store.read_quality(d).get("units", {})
             expected = [f"{ds}/{m}" for ds in ("quotes", "inst_flows", "foreign_holdings") for m in MARKETS] + \
                        ["broker_top/ALL"] + (["block_trades/TWSE"] if ("block_trades", "TWSE") in self.units else [])
             old = f"；已超過每日重試範圍，請手動回補：twchip backfill {d} {d}" if d < retry_from else ""
             for u in expected:
                 ds, m = u.split("/")
+                if units.get(u, {}).get("kept_old"):
+                    continue   # 上面已處理
                 if not self.store.has_curated(ds, m, d) or (u == "broker_top/ALL" and units.get(u, {}).get("status") != "published"):
                     issues.append(f"{d} {u} 逾時未完成（{units.get(u, {}).get('status', '未執行')}：{units.get(u, {}).get('detail', '')}）{old}")
         return issues
