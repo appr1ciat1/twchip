@@ -2,6 +2,7 @@
 
 用法：python scripts/check_finality.py 起日 迄日 [--datasets inst_flows block_trades] [--every 1]
 每個（日, 資料）印一行：存檔與現在的列數、少了幾列、多了幾列、數值不同幾列。
+      python scripts/check_finality.py --fingerprint 日期   （此刻各資料的列數與雜湊，用來找定稿時間）
 另外檢查「法人數字的差異能不能由存檔缺少的鉅額交易解釋」。repo 公開，只印彙總，不印個股。
 """
 from __future__ import annotations
@@ -43,7 +44,37 @@ def table_diff(old: pd.DataFrame, new: pd.DataFrame, ds: str):
     return a, b, list(both[ne.any(axis=1)]), [c for c in vals if ne[c].any()]
 
 
+def fingerprint(d: date) -> int:
+    """印出各資料此刻的列數與內容雜湊。同一天每小時跑一次，雜湊不再改變的時刻就是定稿時間。"""
+    import hashlib
+    from datetime import datetime
+    from twchip.config import TPE
+    cfg = Config()
+    units, _ = default_sources(Fetcher(RawStore(cfg.data_dir), cfg.min_interval))
+    print(f"{datetime.now(TPE):%m-%d %H:%M} 台北，資料日 {d}")
+    for (ds, m), fn in units.items():
+        try:
+            p = fn(d)
+        except Exception as e:  # noqa: BLE001
+            print(f"  {ds}/{m:5} 失敗：{str(e)[:120]}")
+            continue
+        if p.no_data:
+            print(f"  {ds}/{m:5} 無資料（{(p.extras or {}).get('stat')}）")
+            continue
+        if p.df.empty:
+            print(f"  {ds}/{m:5} 空表（只有表頭，0 列）")
+            continue
+        df = conform(p.df, ds)
+        h = hashlib.sha256(df.to_csv(index=False).encode()).hexdigest()[:10]
+        col = {"quotes": "volume_shares", "inst_flows": "total_net", "foreign_holdings": "foreign_shares",
+               "block_trades": "volume_shares"}[ds]
+        print(f"  {ds}/{m:5} {len(df):5} 列  {h}  {col} 絕對值合計 {int(df[col].abs().sum())}")
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--fingerprint":
+        return fingerprint(date.fromisoformat(sys.argv[2]))
     ap = argparse.ArgumentParser()
     ap.add_argument("start", type=date.fromisoformat)
     ap.add_argument("end", type=date.fromisoformat)
@@ -70,13 +101,16 @@ def main() -> int:
             except Exception as e:  # noqa: BLE001
                 print(f"{d} {u:21} 重抓失敗：{str(e)[:160]}")
                 continue
-            if p.no_data or p.df.empty or old.empty:
-                same = old.empty and (p.no_data or p.df.empty)
-                print(f"{d} {u:21} {'兩邊都空' if same else '一邊是空的'}：存檔 {len(old)} 現在 {len(p.df)}")
+            if p.no_data or p.df.empty:
+                n = len(old)
+                print(f"{d} {u:21} 存檔 {n:4} 現在 無資料")
+                t = tot.setdefault(u, [0, 0])
+                t[0] += 1
+                t[1] += n > 0
                 continue
             new = conform(p.df, ds)
             if ds == "block_trades":
-                add, gone = block_diff(old, new)
+                add, gone = block_diff(old, new) if len(old) else (new, old)
                 missing_blk = add.groupby("code")["volume_shares"].sum()
                 share = add["volume_shares"].sum() / new["volume_shares"].sum()
                 n = len(add) + len(gone)
@@ -96,6 +130,13 @@ def main() -> int:
                     if m == "TWSE" and missing_blk is not None:
                         touched = set(chg) | set(add) | set(gone)
                         line += f"；屬於缺少鉅額的股票 {len(touched & set(missing_blk.index))}/{len(touched)}"
+                        # 法人多出來的買賣股數，不該超過該股缺少的鉅額股數
+                        g = [c for c in touched & set(missing_blk.index) if c in x.index and c in y.index]
+                        cols3 = ["fx_buy", "fx_sell", "trust_buy", "trust_sell", "ds_buy", "ds_sell", "dh_buy", "dh_sell"]
+                        cols3 = [c for c in cols3 if c in x.columns]
+                        dv = (y.loc[g, cols3].astype("Float64").fillna(0) - x.loc[g, cols3].astype("Float64").fillna(0)).max(axis=1)
+                        fit = int((dv <= missing_blk.reindex(g).astype("Float64")).sum())
+                        line += f"，差額不超過缺少的鉅額 {fit}/{len(g)}；其餘股票 {len(touched) - len(touched & set(missing_blk.index))}"
                 elif chg:
                     line += f" 欄位 {'、'.join(cols)}"
             t = tot.setdefault(u, [0, 0])
