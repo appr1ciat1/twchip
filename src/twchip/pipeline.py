@@ -24,6 +24,9 @@ from .schemas import DAILY_DATASETS
 from .store import Store
 
 MARKETS = ("TWSE", "TPEX")
+LAST_DAYS = 45      # 往回找「最近一次已發布」資料的日曆日數；更早的視為另一段歷史
+RETRY_DAYS = 10     # 每日排程（twchip run --lookback）自動重試的日曆日數
+H3_MAX_GAP = 4      # H3 用累計買賣超比對時，最多容許中間缺幾個交易日（實測到 4 天，同號率 ≥ 0.93）
 UnitFn = Callable[[date], Parsed]
 BrokerFn = Callable[[str, date], Parsed]
 
@@ -96,8 +99,10 @@ class Pipeline:
         datasets = datasets or list(DAILY_DATASETS)
         if fetch_holidays:
             self.ensure_holidays(sorted({start.year, end.year}))
+        self.verify_holidays(start, end)
         out = {}
-        for d in self.cal.days(start, end, ("trading", "expected", "conflict"), self.now()):
+        # 日曆矛盾的日子不處理：確認日曆之前，抓到的資料不能發布（由 overdue 告警）
+        for d in self.cal.days(start, end, ("trading", "expected"), self.now()):
             try:
                 out[d] = self.run_day(d, datasets, force)
             except Exception:  # noqa: BLE001  單日失敗不影響其他日
@@ -106,6 +111,32 @@ class Pipeline:
             finally:
                 self.cal.save()
         return out
+
+    def verify_holidays(self, start: date, end: date) -> None:
+        """休市表上的平日，過了當天之後向行情端點確認一次真的沒有行情。
+
+        休市日不會進入 run_day，若休市表誤列了交易日，那天會整天無聲缺漏。確認結果記在日曆裡，
+        每個休市日只請求一次。有「當日」行情 → 日曆變成 conflict，由 overdue 告警。這裡不寫入 curated。"""
+        now, seen = self.now(), False
+        for d in self.cal.days(start, end, ("holiday",), now):
+            if now < datetime.combine(d + timedelta(days=1), datetime.min.time(), tzinfo=TPE) or \
+                    self.cal.confirmed_closed(d):
+                continue
+            has: dict[str, Optional[bool]] = {}
+            for m in MARKETS:
+                try:
+                    p = self.units[("quotes", m)](d)
+                    # 端點回傳他日資料不算這天有行情
+                    has[m] = not p.no_data and not p.df.empty and p.served_date == d
+                except Exception as e:  # noqa: BLE001  確認不了就留待下次，不影響其他日
+                    self.log(f"[{d}] 休市確認失敗（{m}）：{e}")
+                    has[m] = None
+            self.cal.observe(d, has["TWSE"], has["TPEX"])
+            seen = True
+            if any(has.values()):
+                self.log(f"[{d}] 休市表列為休市，但官方有行情：{self.cal.status(d, now).reason}")
+        if seen:
+            self.cal.save()
 
     def run_day(self, d: date, datasets: list[str], force: bool = False) -> dict:
         rep = self.store.read_quality(d) or {"date": d.isoformat(), "units": {}}
@@ -158,6 +189,9 @@ class Pipeline:
         """回傳 (缺少的相依, 跨表檢查需要的資料)。"""
         prev = self.cal.previous_trading_day(d)
         ctx = {"prev": self.store.read_curated(ds, m, prev), "prev_date": prev}
+        # 前一交易日缺資料時，舊快照檢查（G5）改用最近一次已發布的資料，不能就此略過
+        last = prev if ctx["prev"] is not None else self.store.last_curated_date(ds, m, d, LAST_DAYS)
+        ctx["last"] = ctx["prev"] if last == prev else self.store.read_curated(ds, m, last)
         if ds == "inst_flows":
             q = self.store.read_curated("quotes", m, d)
             if q is None:
@@ -174,7 +208,27 @@ class Pipeline:
                 return "inst_flows 尚未發布", ctx
             ctx["flows_d"] = fl
             ctx["flows_prev"] = self.store.read_curated("inst_flows", m, prev)
+            ctx["h3"] = {}
+            if last is not None and last != prev:
+                ctx["flows_prev"] = None       # H4 比的是相鄰兩日，有缺日時不適用
+                ctx["flows_d"], ctx["h3"] = self._h3_over_gap(d, m, last, fl)
         return None, ctx
+
+    def _h3_over_gap(self, d: date, m: str, last: date, fl: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+        """前一交易日持股缺漏時的 H3：持股變化橫跨 last~d，就用同一段期間的累計買賣超來比。
+        回傳 (買賣超, rules.foreign_holdings 的額外參數)。"""
+        gap = [x for x in self.cal.days(last + timedelta(days=1), d - timedelta(days=1),
+                                        ("trading", "expected", "conflict"), self.now())]
+        flows = [self.store.read_curated("inst_flows", m, x) for x in gap]
+        miss = [str(x) for x, f in zip(gap, flows) if f is None]
+        if len(gap) <= H3_MAX_GAP and not miss:
+            cum = pd.concat([f[["code", "foreign_net"]] for f in [*flows, fl]], ignore_index=True)
+            return cum.groupby("code", as_index=False)["foreign_net"].sum(), {}
+        if len(gap) == 1:
+            return fl, {"h3_min": rules.H3_MIN_ONE_DAY_GAP}
+        why = f"最近一次已發布的持股是 {last}，中間缺 {len(gap)} 個交易日" + \
+            (f"，且 {'、'.join(miss[:5])} 沒有三大法人" if miss else "")
+        return fl, {"unverifiable": why}
 
     def _record(self, units: dict, key: str, o: UnitOutcome) -> None:
         """寫入品質報告。重跑時遇到已發布的單位（cached），保留當初發布時的檢查明細，只加註最後確認時間；
@@ -196,11 +250,18 @@ class Pipeline:
 
     def _apply_waivers(self, d: date, unit: str, res: list[CheckResult]) -> list[CheckResult]:
         """人工豁免：只對清單中指定的 (日期, 單位, 檢查)，且違反筆數不超過記錄值時，把阻擋改成警告。
-        資料若在豁免之後變了（違反筆數變多），豁免自動失效，照樣隔離。"""
+        資料若在豁免之後變了（違反筆數變多），豁免自動失效，照樣隔離。
+        沒有違反筆數的檢查（日期、欄位、列數、同號率等）無法用筆數判斷有沒有惡化，
+        所以豁免必須另外記錄當時的 detail，內容完全相同才有效。"""
+        def valid(w: dict, r: CheckResult) -> bool:
+            return r.n_bad <= int(w["max_n_bad"]) if r.n_bad > 0 else w.get("detail") == r.detail
         out = []
         for r in res:
             w = next((w for w in self._waivers() if r.blocking_fail and w["date"] == d.isoformat()
-                      and w["unit"] == unit and w["check"] == r.id and r.n_bad <= int(w["max_n_bad"])), None)
+                      and w["unit"] == unit and w["check"] == r.id), None)
+            if w is not None and not valid(w, r):
+                self.log(f"[{d}] {unit} {r.id} 的豁免與目前資料不符，不適用：{r.detail}")
+                w = None
             if w is not None:
                 r = CheckResult(r.id, r.name, "W", r.status, f"{r.detail}［人工豁免：{w['reason']}］",
                                 r.n_bad, r.examples)
@@ -236,13 +297,13 @@ class Pipeline:
             return UnitOutcome("not_published", "官方回應無資料", served_date=str(p.served_date), raw=raw)
         # 鉅額交易每天筆數差異很大（實測 22~92 筆），不做列數檢查（G4）
         counts = [] if ds == "block_trades" else self.store.recent_counts(ds, m, d)
-        res = rules.generic(p, d, ds, counts, ctx["prev"])
+        res = rules.generic(p, d, ds, counts, ctx["last"])
         if ds == "quotes":
             res += rules.quotes(p.df, ctx["prev"])
         elif ds == "inst_flows":
             res += rules.inst_flows(p.df, ctx["quotes"], self.cfg.f4_tol_for(m))
         elif ds == "foreign_holdings":
-            res += rules.foreign_holdings(p.df, ctx["prev"], ctx["flows_d"], ctx.get("flows_prev"))
+            res += rules.foreign_holdings(p.df, ctx["last"], ctx["flows_d"], ctx.get("flows_prev"), **ctx["h3"])
         elif ds == "block_trades":
             res += rules.block_trades(p.df, ctx["quotes"], p.extras)
         res = self._apply_waivers(d, f"{ds}/{m}", res)
@@ -278,7 +339,8 @@ class Pipeline:
         # 先前的豁免要依目前行情重新確認：只有行情裡成交 0 股、或不在行情裡（停牌、下市）的才維持
         exempt = {c for c in exempt if c not in qidx.index or
                   (pd.notna(qidx.loc[c].get("volume_shares")) and qidx.loc[c]["volume_shares"] == 0)}
-        prev = self.store.read_curated("broker_top", "ALL", self.cal.previous_trading_day(d))
+        prev = self.store.read_curated("broker_top", "ALL",
+                                       self.store.last_curated_date("broker_top", "ALL", d, LAST_DAYS))
         ref = self._t5_reference(d, quotes)
         blk = self._block_shares(d)   # None = 當日鉅額交易尚未發布 → T5 只能警告
         # 沒有設定鉅額交易來源時（例如測試），沿用未扣除的比較
@@ -417,20 +479,27 @@ class Pipeline:
 
     # ------------------------------------------------------------ 告警
 
-    def overdue(self, lookback_days: int = 10) -> list[str]:
-        """超過 SLA 仍未完成的單位，以及尚未人工確認的臨時休市。"""
+    def overdue(self, lookback_days: Optional[int] = None) -> list[str]:
+        """超過 SLA 仍未完成的單位，以及尚未人工確認的臨時休市。
+        預設從本機最早一筆行情查起：沒完成的日子不會因為過了幾天就不再告警。"""
         now = self.now()
         end = now.date()
+        retry_from = end - timedelta(days=RETRY_DAYS)
+        if lookback_days is None:
+            first = [x[0] for x in (self.store.curated_dates("quotes", m) for m in MARKETS) if x]
+            start = min([retry_from, *first])
+        else:
+            start = end - timedelta(days=lookback_days)
         issues = []
-        for d in self.cal.days(end - timedelta(days=lookback_days), end,
+        for d in self.cal.days(start, end,
                                ("trading", "expected", "conflict", "closed_unscheduled"), now):
             st = self.cal.status(d, now)
             if st.status == "conflict":
-                issues.append(f"{d} 日曆矛盾：{st.reason}")
+                issues.append(f"{d} 日曆矛盾：{st.reason}；人工確認有交易後加入 calendar.CONFIRMED_TRADING")
                 continue
             if st.status == "closed_unscheduled":
                 if d.isoformat() not in SEED_UNSCHEDULED:
-                    issues.append(f"{d} 推定為臨時休市（上市上櫃皆無行情），請人工確認")
+                    issues.append(f"{d} 推定為臨時休市（上市上櫃皆無行情），請人工確認後加入 calendar.SEED_UNSCHEDULED")
                 continue
             age_h = (now - datetime.combine(d, datetime.min.time(), tzinfo=TPE)).total_seconds() / 3600
             if age_h < self.cfg.sla_hours:
@@ -438,8 +507,9 @@ class Pipeline:
             units = self.store.read_quality(d).get("units", {})
             expected = [f"{ds}/{m}" for ds in ("quotes", "inst_flows", "foreign_holdings") for m in MARKETS] + \
                        ["broker_top/ALL"] + (["block_trades/TWSE"] if ("block_trades", "TWSE") in self.units else [])
+            old = f"；已超過每日重試範圍，請手動回補：twchip backfill {d} {d}" if d < retry_from else ""
             for u in expected:
                 ds, m = u.split("/")
                 if not self.store.has_curated(ds, m, d) or (u == "broker_top/ALL" and units.get(u, {}).get("status") != "published"):
-                    issues.append(f"{d} {u} 逾時未完成（{units.get(u, {}).get('status', '未執行')}：{units.get(u, {}).get('detail', '')}）")
+                    issues.append(f"{d} {u} 逾時未完成（{units.get(u, {}).get('status', '未執行')}：{units.get(u, {}).get('detail', '')}）{old}")
         return issues

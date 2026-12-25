@@ -51,16 +51,7 @@ IF, FH, Q, BT = "inst_flows/TWSE", "foreign_holdings/TWSE", "quotes/TWSE", "bloc
 # 已知漏洞：案例編號 → 一句話。修好後要從這裡移除。
 KNOWN = {
     "G2-crash": "上櫃法人改版時 rules.inst_flows 對空表丟例外：不隔離，當天排在它後面的單位也全部沒處理",
-    "G5-skip": "前一日缺資料時 G5、H3 略過，資料仍發布",
-    "G6-holiday": "休市表誤列交易日時，那天不抓、不衝突、不告警",
-    "F-null": "法人數值全為 NULL 時 F1~F4 空轉通過並發布",
-    "Q-null": "行情數值全為 NULL 時 Q1、Q4 空轉通過；有前一日時 Q2 丟例外（當天停擺），沒有前一日時直接通過",
-    "W-nbad": "沒有違反筆數的檢查（n_bad=0）豁免後永不失效",
-    "SLA-age": "超過 10 天仍未完成的日子不再重試，也不再告警",
-    "AUD-gone": "稽核重抓得到空資料（被擋、限流、改版）時，比對鍵變成空的，回報 0 列不同",
-    "AUD-empty": "稽核抽不到任何樣本時仍回報成功",
     "DOC-ids": "docs/DESIGN.md 列為檢查、但 rules.py 沒有實作",
-    "SITE-gap": "累計視窗中缺一天時照樣加總，排行榜沒有標示",
 }
 
 

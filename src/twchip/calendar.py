@@ -33,6 +33,8 @@ SEED_CLOSURES = {
     "2026-09-28": "教師節", "2026-10-09": "國慶日補假", "2026-10-26": "光復節補假", "2026-12-25": "行憲紀念日",
 }
 SEED_UNSCHEDULED = {"2026-07-10": "颱風休市（巴威）", "2026-10-23": "颱風休市"}
+# 休市表列為休市、但人工確認其實有交易的日子（日曆矛盾告警的解除方式）。格式：{"YYYY-MM-DD": "理由"}
+CONFIRMED_TRADING: dict[str, str] = {}
 
 
 def _b(x) -> Optional[bool]:
@@ -105,7 +107,7 @@ class Calendar:
         tp = _b(obs["observed_tpex"]) if obs is not None else None
         seen = tw is True or tp is True
         both_empty = tw is False and tp is False
-        if d in self.holidays:
+        if d in self.holidays and d.isoformat() not in CONFIRMED_TRADING:
             if seen:
                 return DayStatus(d, "conflict", f"休市表 {self.holidays[d]}，但有行情")
             return DayStatus(d, "holiday", self.holidays[d])
@@ -115,6 +117,13 @@ class Calendar:
         if both_empty and now >= deadline:
             return DayStatus(d, "closed_unscheduled", SEED_UNSCHEDULED.get(d.isoformat(), "平日無行情（臨時休市？）"))
         return DayStatus(d, "expected")
+
+    def confirmed_closed(self, d: date) -> bool:
+        """兩個市場都已確認當天沒有行情。"""
+        if d not in self.df.index:
+            return False
+        o = self.df.loc[d]
+        return _b(o["observed_twse"]) is False and _b(o["observed_tpex"]) is False
 
     def days(self, start: date, end: date, statuses: Iterable[str] = ("trading", "expected"),
              now: Optional[datetime] = None) -> list[date]:
