@@ -392,6 +392,7 @@ def test_fubon_not_requested_before_ready_time(tmp_path):
                           + timedelta(hours=h, minutes=m))
     calls = []
     p = make(tmp_path, mk, now=at(20))                     # 20:17
+    p.cfg.settle_hours = {}                                # 只測富邦自己的時間限制
     p.broker_fn = _fubon(mk, lambda c, d: d, calls)
     p.run(DAYS[0], last, fetch_holidays=False)
     u = p.store.read_quality(last)["units"]["broker_top/ALL"]
@@ -411,6 +412,7 @@ def test_fubon_ready_time_can_be_disabled(tmp_path, monkeypatch, v):
     monkeypatch.setenv("TWCHIP_FUBON_NOT_BEFORE", v)
     mk, last = Market(DAYS), DAYS[-1]
     p = make(tmp_path, mk, now=lambda: datetime.combine(last, datetime.min.time(), tzinfo=TPE) + timedelta(hours=17))
+    p.cfg.settle_hours = {}        # 只測富邦自己的時間限制
     p.run(DAYS[0], last, fetch_holidays=False)
     assert status(p, last)["broker_top/ALL"] == "published"
 
