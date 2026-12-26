@@ -280,3 +280,68 @@ def test_rank_lists_missing_days(tmp_path):
     r = {w: json.loads((tmp_path / f"site/data/rank_{w}.json").read_text(encoding="utf-8")) for w in (1, 5)}
     assert r[1]["missing"] == {}
     assert r[5]["missing"] == {"TWSE": [str(DAYS[-4]), str(DAYS[-3])], "TPEX": [str(DAYS[-4])]}
+
+
+# ---------------------------------------------------------------- 定稿時間
+def _with_blocks(tmp_path, h, fn, start=D):
+    p = make(tmp_path, MK, now=at(D, h))
+    p.units[("block_trades", "TWSE")] = fn
+    p.run(start, D, fetch_holidays=False)
+    return p
+
+
+def _blank(d):
+    """官方收盤前的回應：stat OK、有表頭、0 列。"""
+    return Parsed("block_trades", "TWSE", pd.DataFrame(columns=["date", "market", "seq", "code"]), d,
+                  extras={"reported_total_shares": 0, "reported_total_value": 0, "total_rows": 1})
+
+
+def test_unsettled_units_are_not_requested_before_21(tmp_path):
+    """16:17 的上市成交量、法人、鉅額都不是定稿（2026-11-09~12-24 連續 33 天）：21:00 前不抓，也不可誤判休市。"""
+    run(tmp_path, end=PREV)
+    asked = []
+    p = make(tmp_path, MK, now=at(D, 20.9))
+    for k, f in list(p.units.items()):
+        p.units[k] = lambda d, k=k, f=f: asked.append(k) or f(d)
+    p.units[("block_trades", "TWSE")] = lambda d: asked.append(("block_trades", "TWSE")) or _blank(d)
+    p.run(D, D, fetch_holidays=False)
+    assert asked == [("quotes", "TPEX")]                          # 上櫃行情當下即定稿
+    p = make(tmp_path, MK, now=at(D, 21.3))
+    p.run(D, D, fetch_holidays=False)
+    st = {k: v["status"] for k, v in p.store.read_quality(D)["units"].items()}
+    assert {k for k, v in st.items() if v == "published"} >= {"quotes/TWSE", "inst_flows/TWSE", "inst_flows/TPEX",
+                                                              "foreign_holdings/TWSE", "broker_top/ALL"}, st
+
+
+def test_waiting_is_not_evidence_of_closure(tmp_path):
+    run(tmp_path, end=PREV)
+    faults = {("quotes", "TPEX", D): lambda mk: Parsed("quotes", "TPEX", pd.DataFrame(), None, no_data=True)}
+    p = make(tmp_path, MK, faults, now=at(D, 17))
+    p.run(D, D, fetch_holidays=False)
+    assert p.cal.status(D, at(D, 41)()).status == "expected"      # 上市還沒去抓，不可推定臨時休市
+
+
+def test_blank_block_table_waits_until_next_day(tmp_path):
+    run(tmp_path)
+    U = "block_trades/TWSE"
+    p = _with_blocks(tmp_path, 22, _blank)
+    assert unit(p, U)["status"] == "not_published" and not p.store.has_curated("block_trades", "TWSE", D)
+    p = _with_blocks(tmp_path, 25, _blank)                        # 隔日仍是空表 → 當日確實沒有
+    assert unit(p, U)["status"] == "published" and p.store.read_curated("block_trades", "TWSE", D).empty
+
+    def wrong_day(d):
+        x = _blank(d)
+        x.served_date = PREV
+        return x
+    p.store.curated_path("block_trades", "TWSE", D).unlink()
+    assert unit(_with_blocks(tmp_path, 25, wrong_day), U)["status"] == "quarantined"
+
+
+def test_force_only_refetches_named_datasets(tmp_path):
+    run(tmp_path)
+    asked = []
+    p = make(tmp_path, MK, now=at(D, 26))
+    for k, f in list(p.units.items()):
+        p.units[k] = lambda d, k=k, f=f: asked.append(k[0]) or f(d)
+    p.run(D, D, ["inst_flows"], force=True, fetch_holidays=False)
+    assert set(asked) == {"inst_flows"}

@@ -255,7 +255,8 @@ def block_trades(df: pd.DataFrame, quotes_df: Optional[pd.DataFrame],
                  extras: Optional[dict] = None) -> list[CheckResult]:
     out, extras = [], extras or {}
     if df.empty:
-        return [ok("K0", "當日鉅額交易", "W", "當日無鉅額交易")]
+        # 空表是否代表「當日無鉅額」由 pipeline 依時間判斷；走到這裡代表日期或欄位不對，不能放行
+        return [bad("K0", "當日鉅額交易", "B", "空表，無法確認當日有無鉅額交易")]
     # K4：各筆加總 = 官方「總計」列。抓到總計列才能確認沒有漏抓或多抓。
     ts, tv = extras.get("reported_total_shares"), extras.get("reported_total_value")
     if ts is None or tv is None:

@@ -72,10 +72,12 @@ def at(d, hours):
     return lambda: datetime.combine(d, datetime.min.time(), tzinfo=TPE) + timedelta(hours=hours)
 
 
-def make(root, faults=None, broker=None, now=None, waivers=None):
+def make(root, faults=None, broker=None, now=None, waivers=None, settle=True):
     """faults：{單位: 改壞 Parsed 的函式}，只作用在 D；broker 同理，只作用在 1101。"""
     cfg = Config(data_dir=root, broker_codes=CODES)
     cfg.waivers_path = root / "waivers.json"
+    if not settle:       # 關掉定稿等待，單獨檢查別的時間限制
+        cfg.settle_hours = {}
     if waivers:
         cfg.waivers_path.write_text(json.dumps(waivers), encoding="utf-8")
     faults, units = faults or {}, {}
@@ -307,7 +309,18 @@ def cases(b: Bench) -> None:
     b.add("IDEM", "再跑一次：0 個新發布", 0, r3.p.n_published)
     r = b.run(now=at(D, 22))
     b.add("SETTLE", "上櫃外資持股隔日 0 時前不抓", "not_published", b.st(r, "foreign_holdings/TPEX"))
-    r = b.run(now=at(D, 20))
+    r = b.run(now=at(D, 17))
+    b.add("SETTLE-21", "上市行情、法人、鉅額 21:00 前不抓；上櫃行情照抓",
+          ["not_published"] * 3 + ["published"],
+          [b.st(r, u) if r.units[u]["status"] != "not_published" or "等待" in r.units[u]["detail"] else "已去抓"
+           for u in (Q, IF, BT, "quotes/TPEX")])
+
+    def blank(p):
+        p.df = p.df.head(0)
+        p.extras.update(reported_total_shares=0, reported_total_value=0)
+    r = b.run(now=at(D, 22), faults={BT: blank})
+    b.add("K0-blank", "鉅額只有表頭：當天不可當成「無鉅額」發布", "not_published", b.st(r, BT))
+    r = b.run(now=at(D, 20), settle=False)
     b.add("FUBON", "富邦 21:00 前不請求", "not_published", b.st(r, A))
 
     w = lambda c, n: [{"date": str(D), "unit": IF, "check": c, "max_n_bad": n, "reason": "測試"}]  # noqa: E731

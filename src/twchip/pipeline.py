@@ -26,6 +26,7 @@ from .store import Store
 MARKETS = ("TWSE", "TPEX")
 LAST_DAYS = 45      # 往回找「最近一次已發布」資料的日曆日數；更早的視為另一段歷史
 RETRY_DAYS = 10     # 每日排程（twchip run --lookback）自動重試的日曆日數
+WAITING = "等待官方定稿"
 H3_MAX_GAP = 4      # H3 用累計買賣超比對時，最多容許中間缺幾個交易日（實測到 4 天，同號率 ≥ 0.93）
 UnitFn = Callable[[date], Parsed]
 BrokerFn = Callable[[str, date], Parsed]
@@ -145,7 +146,7 @@ class Pipeline:
 
         # 1) 行情：決定這天是不是交易日，也是所有跨表檢查的基準
         for m in MARKETS:
-            o = self._unit(d, "quotes", m, force)
+            o = self._unit(d, "quotes", m, force and "quotes" in datasets)   # 強制重抓只限指定的資料集
             self._record(d, units, f"quotes/{m}", o)
         tw = self._has(d, "quotes", "TWSE", units)
         tp = self._has(d, "quotes", "TPEX", units)
@@ -180,7 +181,8 @@ class Pipeline:
             return True
         st = units.get(f"{ds}/{m}", {}).get("status")
         if st == "not_published":
-            return False
+            # 還在等定稿、根本沒去抓：不知道有沒有行情，不能當成「沒有」（否則會被推定為臨時休市）
+            return None if units[f"{ds}/{m}"].get("detail", "").startswith(WAITING) else False
         if st == "quarantined":
             return True  # 有資料，只是沒通過檢查
         return None
@@ -285,7 +287,7 @@ class Pipeline:
         if wait is not None:
             ready = datetime.combine(d, datetime.min.time(), tzinfo=TPE) + timedelta(hours=wait)
             if self.now() < ready:
-                return UnitOutcome("not_published", f"等待官方定稿：{ready:%Y-%m-%d %H:%M} 之後才抓")
+                return UnitOutcome("not_published", f"{WAITING}：{ready:%Y-%m-%d %H:%M} 之後才抓")
         missing, ctx = self._deps(d, ds, m)
         if missing:
             return UnitOutcome("blocked", missing)
@@ -294,16 +296,18 @@ class Pipeline:
         except FetchError as e:
             return UnitOutcome("error", str(e))
         raw = [str(r.path) for r in p.raw]
-        if p.no_data:
+        # 只有表頭的空表和「無資料」一樣：官方在收盤前就會先給空表，不能當成當日無鉅額交易
+        blank = ds == "block_trades" and p.df.empty and not p.field_issues and p.served_date == d
+        if p.no_data or blank:
             # 鉅額交易可能整天都沒有。三個條件都成立才認定為「當日無鉅額交易」：
-            # 官方明確回「沒有符合條件的資料」（不是限流或錯誤）、行情已發布、已過隔日 0 時（報表一定已產生）。
-            stat = str((p.extras or {}).get("stat") or "")
-            if ds == "block_trades" and "沒有符合條件" in stat and \
+            # 官方明確回「沒有符合條件的資料」或當日空表（不是限流或錯誤）、行情已發布、已過隔日 0 時（報表一定已產生）。
+            stat = "空表" if blank else str((p.extras or {}).get("stat") or "")
+            if ds == "block_trades" and (blank or "沒有符合條件" in stat) and \
                     self.now() >= datetime.combine(d + timedelta(days=1), datetime.min.time(), tzinfo=TPE):
                 self.store.write_curated(ds, m, d, pd.DataFrame(columns=["date", "market", "code", "seq"]))
                 chk = [ok("K0", "當日鉅額交易", "W", f"當日無鉅額交易（官方：{stat}）").to_dict()]
                 return UnitOutcome("published", "當日無鉅額交易", 0, str(p.served_date), chk, raw)
-            return UnitOutcome("not_published", "官方回應無資料", served_date=str(p.served_date), raw=raw)
+            return UnitOutcome("not_published", "官方回應空表" if blank else "官方回應無資料", served_date=str(p.served_date), raw=raw)
         # 鉅額交易每天筆數差異很大（實測 22~92 筆），不做列數檢查（G4）
         counts = [] if ds == "block_trades" else self.store.recent_counts(ds, m, d)
         res = rules.generic(p, d, ds, counts, ctx["last"])

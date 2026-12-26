@@ -5,10 +5,21 @@ name: audit
 on:
   schedule:
     - cron: "41 3 * * 0"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      finality_from:
+        description: "填起日 YYYY-MM-DD：改為逐日比對存檔與官方現值（唯讀，不上傳）；空白 = 一般抽樣稽核"
+        default: ""
+      finality_to:
+        description: "迄日 YYYY-MM-DD"
+        default: ""
+      finality_datasets:
+        description: "要比對的資料（空白分隔）"
+        default: "block_trades inst_flows"
 
 concurrency:
-  group: twchip-data
+  # 唯讀比對不寫資料，用自己的群組，避免擠掉排隊中的 daily
+  group: ${{ inputs.finality_from && 'twchip-finality' || 'twchip-data' }}
   cancel-in-progress: false
 
 permissions:
@@ -33,7 +44,15 @@ jobs:
       - run: twchip hf-pull --years $(( $(date -u +%Y) - 1 )) $(date -u +%Y)
       - id: start
         run: echo "ts=$(date +%s)" >> "$GITHUB_OUTPUT"
-      - run: twchip audit --n 12 --days 90
+      - name: 逐日比對存檔與官方現值
+        if: inputs.finality_from != ''
+        env:
+          FROM: ${{ inputs.finality_from }}
+          TO: ${{ inputs.finality_to }}
+          DATASETS: ${{ inputs.finality_datasets }}
+        run: python -u scripts/check_finality.py "$FROM" "$TO" --datasets $DATASETS
+      - if: inputs.finality_from == ''
+        run: twchip audit --n 12 --days 90
       - name: 上傳稽核時抓到的原始回應（證據）
-        if: always()
+        if: always() && inputs.finality_from == ''
         run: twchip hf-push --since ${{ steps.start.outputs.ts }} --message "audit $(date -u +%F)"
