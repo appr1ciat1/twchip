@@ -13,6 +13,9 @@ on:
       finality_to:
         description: "迄日 YYYY-MM-DD"
         default: ""
+      finality_datasets:
+        description: "要比對的資料（空白分隔）"
+        default: "block_trades inst_flows"
 
 concurrency:
   # 唯讀比對不寫資料，用自己的群組，避免擠掉排隊中的 daily
@@ -46,7 +49,8 @@ jobs:
         env:
           FROM: ${{ inputs.finality_from }}
           TO: ${{ inputs.finality_to }}
-        run: python -u scripts/check_finality.py "$FROM" "$TO"
+          DATASETS: ${{ inputs.finality_datasets }}
+        run: python -u scripts/check_finality.py "$FROM" "$TO" --datasets $DATASETS
       - if: inputs.finality_from == ''
         run: twchip audit --n 12 --days 90
       - name: 上傳稽核時抓到的原始回應（證據）
